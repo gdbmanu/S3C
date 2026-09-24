@@ -3,6 +3,8 @@ import matplotlib.patches as mpatches
 
 import numpy as np
 
+import math
+
 import torch
 import torch.nn.functional as F
 
@@ -291,10 +293,15 @@ def compute_norm_grid(
     IGUB=False,
     grid_size=11,
     y_min=-5/6, y_max=5/6,
-    device='cuda'
+    device='cuda',
+    MIXED=False,
+    z_linear_head=None,
 ):
     device = next(dino_student_y.parameters()).device
     img1   = img1.to(device)
+
+    if MIXED:
+        assert z_linear_head is not None
 
     # ── normalisation batch dim ───────────────────────────────────────
     if img1.ndim == 3:
@@ -309,11 +316,21 @@ def compute_norm_grid(
     grid_flat = grid.reshape(-1, 2)            # (G*G, 2)
     G2       = grid_flat.shape[0]              # G*G = 121
 
-    y_batch = grid_flat.unsqueeze(0) 
+    #y_batch = grid_flat.unsqueeze(0) 
+    y_batch = grid_flat.unsqueeze(0).expand(B, -1, -1)   # (B, G*G, 2)
     # ── forward ──────────────────────────────────────────────────────
     _, z_y = dino_student_y(img1, y_batch, layernorm=False)  # (B*G*G, D)
     if IGUB:
         z_center = z_y[:, G2//2 + 1, :].unsqueeze(1).unsqueeze(1)
+
+    if MIXED:
+        logits = z_linear_head(z_y.view(B * G2, -1)).view(B, G2, 1000)  # (B, G*G, 1000)
+        p      = F.softmax(logits, dim=2)                                 # (B, G*G, 1000)
+        p_map  = torch.max(p, dim=2).values.reshape(B, grid_size, grid_size)  # (B, G, G)
+        log_p  = F.log_softmax(logits, dim=2)         # (B, G*G, 1000) — plus stable numériquement
+        #H      = -(p * log_p).sum(dim=2)              # (B, G*G)
+        #H_map  = H.reshape(B, grid_size, grid_size)   # (B, G, G)
+        #H_score = H_map / math.log(1000)
 
     # ── reshape → (B, G, G, D) ───────────────────────────────────────
     D      = z_y.shape[-1]
@@ -323,7 +340,11 @@ def compute_norm_grid(
     if not IGUB:
         saliency = torch.linalg.norm(z_y, dim=-1)                     # (B, G, G)
     else:
-        saliency = torch.sum(z_y * z_center, dim=-1)
+        saliency = torch.sum(z_y * z_center , dim=-1) / torch.linalg.norm(z_center, dim=-1) 
+
+    if MIXED:
+        saliency = p_map #saliency * p_map #H_score #
+
 
     # ── position maximale par image ───────────────────────────────────
     # argmax sur la grille aplatie
