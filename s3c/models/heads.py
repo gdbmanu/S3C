@@ -2151,7 +2151,7 @@ class WhatTransformer(nn.Module):
     def __init__(self, emb_dim=768,
                  n_heads=12, n_blocks=2, dropout=0.1, pretrained_embeddings=None, 
                  residual = False, skip_ff_l=False,
-                 n_classes=1000, frozen_emb = True,
+                 n_classes=1000, frozen_emb = True,  
                  label_smoothing=0.1, label_mask = 0.2):
         super().__init__()
         
@@ -2160,13 +2160,16 @@ class WhatTransformer(nn.Module):
         ])
         
         self.pre_norm_l  = nn.LayerNorm(emb_dim)   
+        self.label_smoothing = label_smoothing
+        self.smooth_drop = nn.Dropout(self.label_smoothing)
         self.pre_l_ffn = nn.Sequential(
             nn.Linear(emb_dim, 4 * emb_dim),
             nn.GELU(),
             nn.Dropout(dropout),
             nn.Linear(4 * emb_dim, emb_dim),
-            nn.Dropout(label_smoothing), # !!!! increase label embedding entropy
+            self.smooth_drop, # !!!! increase label embedding entropy
         )
+        
 
         # label Token — embedding appris     
         self.cls_token  = nn.Parameter(torch.randn(1, 1, emb_dim))
@@ -2190,7 +2193,7 @@ class WhatTransformer(nn.Module):
         B = views.size(0)
 
         # LABELS pre-processing (B, emb_dim)
-        if labels is not None and self.training:
+        if labels is not None and self.training and self.label_mask > 0.:
             mask   = torch.rand(B, device=views.device) < self.label_mask
             l_emb  = self.label_embedding(labels)  # (B, emb_dim)
             cls_   = self.cls_token.expand(B, -1, -1).squeeze(1)
@@ -2200,7 +2203,8 @@ class WhatTransformer(nn.Module):
         else:
             l_emb  = self.cls_token.expand(B, -1, -1).squeeze(1)   
         if self.skip_ff_l:
-            l_emb = self.pre_norm_l(l_emb).unsqueeze(1) 
+            #l_emb = self.pre_norm_l(l_emb).unsqueeze(1) 
+            l_emb = self.pre_norm_l(self.smooth_drop(l_emb)).unsqueeze(1) 
         else: 
             l_emb = self.pre_norm_l(self.pre_l_ffn(l_emb)).unsqueeze(1) 
             

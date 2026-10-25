@@ -68,16 +68,15 @@ flat = False
 train_epochs = 3000
 mu = 1               # spatial probe weight
 
-alpha = 1e-3
-delta = 3e-4
+alpha = 3e-5
+delta = 3e-6
 
 inv_temp = 1
 stop_gradient = False
 
 index_embeddings = True 
-synset_level = 4
 
-label_smoothing = 0.1
+label_smoothing = 0.5
 label_mask = 0.
 
 residual = True
@@ -162,9 +161,9 @@ os.makedirs(save_dir, exist_ok=True)
 
 
 if train_epochs >= 100:
-    weight_decay=3e-4
+    weight_decay=3e-5
 else:
-    weight_decay=1e-3
+    weight_decay=1e-4
 
 # optimizer = torch.optim.AdamW(
 #     ist_transformer.parameters(),
@@ -177,7 +176,7 @@ for n, p in ist_transformer.named_parameters():
     (no_decay if p.ndim < 2 or "cls_token" in n or "embedding" in n else decay).append(p)
     
 optimizer = torch.optim.AdamW(
-    [{"params": decay, "weight_decay": 0.05},
+    [{"params": decay, "weight_decay": 0.03},
      {"params": no_decay, "weight_decay": 0.0}],
     lr=delta)
 
@@ -226,38 +225,46 @@ for epoch in range(train_epochs):
 
     for batch_idx, (features, sxs, sys_, labels) in enumerate(pbar):
 
-        batch_size, n = sxs.shape
-
         #features  : (B, n_saccades_max, 768)
         features = features.to(device)
         labels   = labels.to(device)
         sxs   = sxs.to(device)
         sys_   = sys_.to(device)
 
-        # images avec au moins une vue labellisée (les autres sont écartées du batch)
-        has_lab = labels >= 0
-        valid = has_lab.any(dim=1)
+        # écarte les images sans aucune vue labellisée
+        valid = (labels >= 0).any(dim=1)
         if not valid.any():
             continue
-        features, labels, has_lab = features[valid], labels[valid], has_lab[valid]
+        features, labels = features[valid], labels[valid]
         sxs, sys_ = sxs[valid], sys_[valid]
+
         B, n = labels.shape
         ar = torch.arange(B, device=device)
 
-        rnd = torch.rand(B, n, device=device)   # scores aléatoires, utilisés pour les deux tirages
+        # mélange indépendant des n vues de chaque image
+        perms = torch.stack([torch.randperm(n, device=device) for _ in range(B)])   # (B, n)
+        features = features[ar.unsqueeze(1), perms]        # (B, n, 768), vues mélangées
+        labels   = labels.gather(1, perms)                 # (B, n), même mélange
+        has_lab  = labels >= 0
 
-        # 2. cible : une vue labellisée tirée au hasard par image
-        j = rnd.masked_fill(~has_lab, 2.0).argmin(dim=1)   # (B,)
+        # 2. cible : la première vue labellisée (donc tirée au hasard, car mélangée)
+        j        = has_lab.int().argmax(dim=1)             # (B,) indice de la 1re vue labellisée
         z_star   = features[ar, j]                         # (B, 768)
         lab_star = labels[ar, j]                           # (B,)
 
-        # 1. entrées : b_teacher vues SANS label tirées au hasard
+        assert lab_star.min() >= 0 and lab_star.max() < n_labels, (lab_star.min(), lab_star.max(), n_labels)
+
+        # 1. entrées : les b_teacher premières vues SANS label
         n_unlab = (~has_lab).sum(dim=1).min().item()
         if n_unlab == 0:
             continue
         b_teacher = min(np.random.randint(1, n_uplet_teacher), n_unlab)
-        idx_t = rnd.masked_fill(has_lab, 2.0).argsort(dim=1)[:, :b_teacher]   # (B, b_teacher)
-        features_t = features[ar.unsqueeze(1), idx_t]                          # (B, b_teacher, 768)
+
+        order = (~has_lab).int().argsort(dim=1, descending=True, stable=True)   # non labellisées d'abord
+        idx_t = order[:, :b_teacher]                                            # (B, b_teacher)
+        features_t = features[ar.unsqueeze(1), idx_t]                           # (B, b_teacher, 768)
+
+        assert torch.isfinite(features_t).all()
 
         with torch.autocast(device_type='cuda', dtype=torch.bfloat16):
             output_t = ist_transformer(features_t, lab_star)
@@ -310,30 +317,36 @@ for epoch in range(train_epochs):
                     sxs   = sxs.to(device)
                     sys_   = sys_.to(device)
 
-                    # images avec au moins une vue labellisée (les autres sont écartées du batch)
-                    has_lab = labels >= 0
-                    valid = has_lab.any(dim=1)
+                    # écarte les images sans aucune vue labellisée
+                    valid = (labels >= 0).any(dim=1)
                     if not valid.any():
                         continue
-                    features, labels, has_lab = features[valid], labels[valid], has_lab[valid]
+                    features, labels = features[valid], labels[valid]
                     sxs, sys_ = sxs[valid], sys_[valid]
+
                     B, n = labels.shape
                     ar = torch.arange(B, device=device)
 
-                    rnd = torch.rand(B, n, device=device)   # scores aléatoires, utilisés pour les deux tirages
+                    # mélange indépendant des n vues de chaque image
+                    perms = torch.stack([torch.randperm(n, device=device) for _ in range(B)])   # (B, n)
+                    features = features[ar.unsqueeze(1), perms]        # (B, n, 768), vues mélangées
+                    labels   = labels.gather(1, perms)                 # (B, n), même mélange
+                    has_lab  = labels >= 0
 
-                    # 2. cible : une vue labellisée tirée au hasard par image
-                    j = rnd.masked_fill(~has_lab, 2.0).argmin(dim=1)   # (B,)
+                    # 2. cible : la première vue labellisée (donc tirée au hasard, car mélangée)
+                    j        = has_lab.int().argmax(dim=1)             # (B,) indice de la 1re vue labellisée
                     z_star   = features[ar, j]                         # (B, 768)
                     lab_star = labels[ar, j]                           # (B,)
 
-                    # 1. entrées : b_teacher vues SANS label tirées au hasard
+                    # 1. entrées : les b_teacher premières vues SANS label
                     n_unlab = (~has_lab).sum(dim=1).min().item()
                     if n_unlab == 0:
                         continue
-                    b_teacher = min(np.random.randint(1, n_uplet_teacher), n_unlab)
-                    idx_t = rnd.masked_fill(has_lab, 2.0).argsort(dim=1)[:, :b_teacher]   # (B, b_teacher)
-                    features_t = features[ar.unsqueeze(1), idx_t]                          # (B, b_teacher, 768)
+                    b_teacher = min(n_uplet_teacher, n_unlab)
+
+                    order = (~has_lab).int().argsort(dim=1, descending=True, stable=True)   # non labellisées d'abord
+                    idx_t = order[:, :b_teacher]                                            # (B, b_teacher)
+                    features_t = features[ar.unsqueeze(1), idx_t]                           # (B, b_teacher, 768)
 
                 
                     with torch.autocast(device_type='cuda', dtype=torch.bfloat16):
