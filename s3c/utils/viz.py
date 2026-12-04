@@ -287,6 +287,53 @@ def compute_saliency_grid(
     return z1_ref, z_y_batch, z2, saliency
 
 @torch.no_grad()
+def compute_z_saliency_grid(
+        dino_student_y,
+        dino_teacher,
+        img1, z,
+        grid_size=11,
+        y_min=-5/6, y_max=5/6,
+        zoom=1,
+        device='cuda',
+        norm=False
+    ):
+    device = next(dino_student_y.parameters()).device
+
+    # --- Préparation : force batch size = 1 ---
+    if img1.ndim == 3:
+        img1 = img1.unsqueeze(0)
+    img1 = img1.to(device)
+
+    # --- Embedding teacher ---
+    z1_ref = dino_teacher.forward_features(img1)[:, 0, :]   # (1, 768)
+    z2     = z
+
+    # --- Grille 11×11 ---
+    xs = torch.linspace(y_min * zoom, y_max * zoom, grid_size, device=device)
+    ys = torch.linspace(y_min * zoom, y_max * zoom, grid_size, device=device)
+    X, Y = torch.meshgrid(xs, ys, indexing="xy")
+    grid_flat = torch.stack([X, Y], dim=-1).reshape(-1, 2)  # (121, 2)
+
+    # --- Forward student : une seule image, 121 positions simultanées ---
+    # y shape : (1, 121, 2) — B=1, K=121
+    y_batch = grid_flat.unsqueeze(0)                        # (1, 121, 2)
+    z1_batch, z_y_batch = dino_student_y(
+        img1, y_batch, layernorm=False
+    )                                                        # z_y_batch : (1, 121, 768)
+    z_y_batch = z_y_batch.squeeze(0)                        # (121, 768)
+
+    # --- Saliency ---
+    if norm:
+        z_y_batch = F.normalize(z_y_batch, dim=-1)
+        z2        = F.normalize(z2,        dim=-1)
+
+    saliency = torch.sum(z_y_batch * z2, dim=-1)            # (121,)
+    saliency = saliency.reshape(grid_size, grid_size)        # (11, 11)
+
+    return z1_ref, z_y_batch, saliency
+
+
+@torch.no_grad()
 def compute_norm_grid(
     dino_student_y,
     img1,
