@@ -8,6 +8,7 @@ from torchvision import transforms
 from torchvision.transforms import functional as FF
 
 from PIL import Image
+import random
 
 
 
@@ -183,3 +184,63 @@ class FlatTransform:
         out = Image.new(img.mode, img.size)        # noir par défaut
         out.paste(img.crop((left, left, left + side, left + side)), (left, left))
         return out
+    
+# code initial
+
+class RandomGaussianShiftZoom:
+    def __init__(self, shift_std=0.3, zoom_range=(1.0, 2.0)):
+        """
+        shift_std : écart type du déplacement (en proportion de la taille de l'image)
+        zoom_range : tuple (min_zoom, max_zoom)
+        """
+        self.shift_std = shift_std
+        self.zoom_range = zoom_range
+
+    def __call__(self, img):
+        """
+        img : PIL.Image ou Tensor [C,H,W]
+        Retourne une image transformée (même type)
+        """
+        if isinstance(img, torch.Tensor):
+            img = FF.to_pil_image(img)
+
+        w, h = img.size
+
+        # --- 1. Zoom aléatoire ---
+        zoom_factor = random.uniform(*self.zoom_range)
+        w_zoomed, h_zoomed = int(w * zoom_factor), int(h * zoom_factor)
+        zoomed_ref = min(w_zoomed, h_zoomed)   # petit côté zoomé — référence du shift
+        img_zoomed = FF.resize(img, (h_zoomed, w_zoomed),
+                            interpolation=Image.BICUBIC)
+        
+
+        # --- 2. Shift gaussien ---
+        # Tirage d’un déplacement selon N(0, σ)
+        x, y = np.random.normal(0, self.shift_std, 2)
+        x, y = float(np.clip(x, -1, 1)), float(np.clip(y, -1, 1))
+        # centre de fixation dans l'espace zoomé
+        # x,y ∈ [-1,1] définis par rapport au petit côté original
+        cx = w_zoomed / 2 + zoomed_ref * x / 2 #zoomed_ref / 2 * (1 + x / 2)   # ∈ [zoomed_ref/4, 3*zoomed_ref/4]
+        cy = h_zoomed / 2 + zoomed_ref * y / 2 #zoomed_ref / 2 * (1 + y / 2)
+
+        # Zone à recadrer après zoom et shift
+        left   = int(cx - w / 2)
+        top    = int(cy - h / 2)
+        right  = left + w
+        bottom = top  + h
+
+        # padding reflect uniquement si on dépasse l'image zoomée réelle
+        pad_left = max(0, -left);             
+        pad_top = max(0, -top)
+        pad_right = max(0, right  - w_zoomed); 
+        pad_bottom = max(0, bottom - h_zoomed)
+
+        if any([pad_left, pad_top, pad_right, pad_bottom]):
+            img_zoomed = FF.pad(img_zoomed, (pad_left, pad_top, pad_right, pad_bottom), padding_mode='reflect')
+
+        # Recadrage final
+        left += pad_left
+        top  += pad_top 
+        img_shifted = img_zoomed.crop((left, top, left + w, top + h))
+
+        return img_shifted
