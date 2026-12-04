@@ -68,6 +68,7 @@ def main():
         random_levels = t["random_levels"],
         fixed_level   = t["fixed_level"],
         zoom          = t["zoom"],
+        img1_orig     = t["img1_orig"]
     )
 
     # ── entraînement ─────────────────────────────────────────────────────

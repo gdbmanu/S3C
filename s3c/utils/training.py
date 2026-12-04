@@ -125,7 +125,8 @@ def train_teacher_student_Xattn(
     log_path   = os.path.join(save_dir, f"{run_name}_training_log.csv")
 
     data_kwargs = data_kwargs or {}
-    val_data_kwargs = {**data_kwargs, "random_levels": False}
+    val_data_kwargs = {**data_kwargs, "random_levels": False, "img1_orig":False}
+    use_img1_orig = data_kwargs["img1_orig"]
 
     if torch.cuda.is_available():
         torch.backends.cuda.matmul.allow_tf32 = True
@@ -219,12 +220,19 @@ def train_teacher_student_Xattn(
                     torch.cuda.empty_cache()
                 continue
 
-            img1, img2, y_target = img1.to(device), img2.to(device), y_target.to(device)
+            if use_img1_orig:
+                img1_orig = img1[1]
+                img1 = img1[0]
 
-            
+            img1, img2, y_target = img1.to(device), img2.to(device), y_target.to(device)
+            if use_img1_orig:
+                img1_orig = img1_orig.to(device)
 
             with torch.inference_mode(), torch.autocast("cuda", dtype=torch.float16):
-                z1_target = dino_teacher.forward_features(img1)[:, 0, :]
+                if use_img1_orig:
+                    z1_target = dino_teacher.forward_features(img1_orig)[:, 0, :]
+                else:
+                    z1_target = dino_teacher.forward_features(img1)[:, 0, :]
                 z2 = dino_teacher.forward_features(img2)[:, 0, :]
             z1_target, z2 = z1_target.float(), z2.float()   # hors inference_mode, comme avant
 
