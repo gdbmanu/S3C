@@ -1,0 +1,34 @@
+# configs/shift_predictor_Z.yaml -- shift predictor (modèle inverse "sonde") sur des [CLS] pré-enregistrés
+# Les z et leurs positions sont lus dans data.z_dir/{train,val}/<classe>/<image>.pt
+# (format de generate_z_database.py : {"zs": (n_vues, D) float16, "xs": (n_vues,), "ys": (n_vues,)}).
+# Aucun calcul par le teacher : il a servi à générer la base. teacher.run ne sert qu'à nommer les fichiers.
+defaults:
+  - base
+
+teacher:
+  run: "20261105"                # run du teacher ablat (sans L3) -> fichiers 20261105_shift_predictor_<date>_*
+
+data:
+  z_dir: data/Imagenet_Z_ablat   # doit contenir train/ et val/
+  num_workers: 12
+
+training:
+  # ── tête : ShiftPredictor2 (LayerNorm + MLP 512/256, dropout 0.5), comme les sondes précédentes ──
+  head_hidden_dim: 512
+  dropout: 0.5
+  # ── AdamW, warmup linéaire puis cosinus, avancé une fois par epoch ──
+  batch_size: 256
+  epochs: 100
+  lr: 3.0e-6
+  weight_decay: 3.0e-4
+  warmup_epochs: null          # null -> epochs // 6 si epochs > 30, sinon 5 (comme le script d'origine)
+  warmup_start_factor: 0.1
+  amp: bfloat16                # bfloat16 | float16 | none
+  # ── suivi ──
+  log_interval: 100
+  val_batches: 5
+  final_full_val: true         # validation sur toute la base de test à la fin (ligne batch = -1)
+  checkpoint_every: 10         # epochs
+  seed: 0
+  save_dir: ../checkpoints/teacher_student_ablat
+  run_name: null               # null -> date AAAAMMJJ
