@@ -248,7 +248,7 @@ def generate_embeddings(model, split, dataset_raw, output_dir,
         shuffle     = False,
         num_workers = num_workers,
         pin_memory  = True,
-        prefetch_factor = 4,
+        prefetch_factor = 2,    # 32 workers x 2 batches x ~330 Mo ≈ 21 Go de RAM
     )
 
     model.eval()
