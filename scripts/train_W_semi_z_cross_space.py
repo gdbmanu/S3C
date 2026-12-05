@@ -480,8 +480,9 @@ for epoch in range(train_epochs):
             logits = z_linear_head(features.view(batch_size * n_saccades_max, -1))   # (B*n_sac, 1000)
             logits = logits.view(batch_size, n_saccades_max, 1000)                    # (B, n_sac, 1000)
 
-            # logit du label correct pour chaque saccade
-            correct_logits = logits[torch.arange(batch_size), :, labels]              # (B, n_sac)
+            # log-vraisemblance du label correct pour chaque saccade (log-softmax, pas le logit brut :
+            # le logit n'est pas normalisé sur les classes et ne classe pas les vues de la même façon)
+            correct_logits = logits.log_softmax(dim=-1)[torch.arange(batch_size), :, labels]   # (B, n_sac)
             # meilleure saccade
             i_star = correct_logits.argmax(dim=1)                            # (B,)
             # coordonnées
@@ -583,8 +584,8 @@ for epoch in range(train_epochs):
                         logits = z_linear_head(features.view(batch_size * n_saccades_max, -1))   # (B*n_sac, 1000)
                         logits = logits.view(batch_size, n_saccades_max, 1000)                    # (B, n_sac, 1000)
 
-                        # logit du label correct pour chaque saccade
-                        correct_logits = logits[torch.arange(batch_size), :, labels]              # (B, n_sac)
+                        # log-vraisemblance du label correct pour chaque saccade (cf. entraînement)
+                        correct_logits = logits.log_softmax(dim=-1)[torch.arange(batch_size), :, labels]   # (B, n_sac)
                         # meilleure saccade
                         i_star = correct_logits.argmax(dim=1)                            # (B,)
                         # coordonnées

@@ -320,7 +320,7 @@ def main():
     #p.add_argument("--ist_dir", default="../checkpoints/260925_W_sab2__a1e-05_d3e-06_mask0.2_POS_SUP_SMOOTH0.5_INDEX_SYNSET4_RESID_SKIP_t15_space")
     p.add_argument("--n_classes", type=int, default=1000)
     p.add_argument("--shift_dir", default="../checkpoints/260924_SHIFT__a3e-06")
-    p.add_argument("--k_ctx", type=int, default=15)
+    p.add_argument("--k_ctx", type=int, default=15)   # même contexte pour toutes les conditions (entraînement : 1 à 14 vues)
     p.add_argument("--zoom", type=float, default=1.5)
     p.add_argument("--resolution", type=int, default=128)
     p.add_argument("--batch_size", type=int, default=256)
@@ -361,7 +361,6 @@ def main():
             #args.shift_dir = "../checkpoints/261114_SHIFT__a3e-06_FLAT"
             args.head_dir = "../checkpoints/checkpoints_teacher_student_flat/20261022_linear_head_20261026_checkpoint.pt"
             args.n_classes = 112
-            args.k_ctx = 30
             args.out_path = "teacher_one_saccade_forward_FLAT.pt"
         else:
             #args.features_path = "data/Imagenet_grid_Z"
@@ -372,7 +371,6 @@ def main():
             args.shift_dir = "../checkpoints/checkpoints_teacher_student/20261016_shift_predictor_20261030_checkpoint.pt"
             args.head_dir = "../checkpoints/checkpoints_teacher_student/20261016_linear_head_20261021_checkpoint.pt"
             args.n_classes = 109
-            args.k_ctx = 30
             args.out_path = "teacher_one_saccade_forward.pt"
 
     if args.FLAT:
