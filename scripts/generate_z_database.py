@@ -34,7 +34,7 @@ from tqdm import tqdm
 
 # --- Configuration générale ---
 # data_dir = val_dir = "/home/INT/dauce.e/data/Imagenet_full/val"   # Imagenet Validation set
-batch_size = 14 #56
+batch_size = 56
 num_workers = 12
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -42,9 +42,9 @@ resolution = 128
 embed_dim = 768
 
 n_uplet = 30
-grid=True
-orig = True
-n_grid = 11
+grid = False
+orig = False
+#n_grid = 11
 
 
 # Monter le dossier distant
@@ -64,11 +64,13 @@ else:
     train_dir = "~/data/Imagenet_full/train"   # Imagenet Validation set
     val_dir = "~/data/Imagenet_full/val"   # Imagenet Validation set
 
-load_dir = "../checkpoints/checkpoints_EMA_Xattn_260416"
+#load_dir = "../checkpoints/checkpoints_EMA_Xattn_260416"
+load_dir = "../checkpoints/checkpoints_teacher_student"
 
-save_dir = "data/Imagenet_grid_orig_Z" #"data/Imagenet_grid_Z"
 
-epoch_teacher = 20
+save_dir = "data/Imagenet_Z" #"data/Imagenet_grid_Z"
+
+#epoch_teacher = 20
 
 zoom = 1.5
 
@@ -93,7 +95,8 @@ build_foveated_pos_embed(model_orig,
 model = FoveatedMultiViT(model_orig, norm=False)
 
 if not orig:
-    checkpoint_path = os.path.join(load_dir, f"checkpoint_epoch{epoch_teacher}.pt")  # exemple
+    #checkpoint_path = os.path.join(load_dir, f"checkpoint_epoch{epoch_teacher}.pt")  # exemple
+    checkpoint_path = os.path.join(load_dir,"20261016_checkpoint.pt")
     checkpoint = torch.load(checkpoint_path, map_location="cpu")
     # Vérifie les clés disponibles
     print("Clés du checkpoint :", checkpoint.keys())
@@ -234,8 +237,8 @@ def generate_embeddings(model, split, dataset_raw, output_dir,
 if __name__ == "__main__":
     # charger modèle
 
-    for split, dataset_raw in [("train", train_dataset_raw),
-                               #("val",   val_dataset_raw),
+    for split, dataset_raw in [#("train", train_dataset_raw),
+                               ("val",   val_dataset_raw),
                                ]:
         generate_embeddings(
             model           = model,       # FoveatedMultiViT déjà chargé

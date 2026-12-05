@@ -155,14 +155,25 @@ def build_models(args, device, n_classes=1000):
         build_foveated_pos_embed(teacher, **foveated_kw)
 
     if args.model_dir is not None:
-        checkpoint = torch.load(os.path.join(args.model_dir, f"checkpoint_epoch{args.epoch_teacher}.pt"),
-                      map_location="cpu")
-        load_state(teacher, checkpoint["teacher"], "teacher")
+        try:
+            checkpoint = torch.load(os.path.join(args.model_dir, f"checkpoint_epoch{args.epoch_teacher}.pt"),
+                        map_location="cpu")
+        except:
+            checkpoint = torch.load(args.model_dir, map_location="cpu")
+        state_dict = checkpoint["teacher"]
+        missing, unexpected = teacher.load_state_dict(state_dict, strict=False)
+        print("➡️ Poids chargés (teacher).")
+        print("❗ Paramètres manquants :", missing)
+        print("⚠️ Paramètres inattendus :", unexpected)
+
     teacher.to(device).eval()
 
     # shift_predictor (clé "mlp" du checkpoint) 260924_SHIFT__a3e-06
-    shift_checkpoint = torch.load(os.path.join(args.shift_dir, f"checkpoint_epoch100.pt"),
+    try:
+        shift_checkpoint = torch.load(os.path.join(args.shift_dir, f"checkpoint_epoch100.pt"),
                       map_location="cpu")
+    except:
+        shift_checkpoint = torch.load(args.shift_dir, map_location="cpu")
     shift_predictor = ShiftPredictor2(emb_dim=embed_dim, hidden_dim=512)
     load_state(shift_predictor, shift_checkpoint["shift_predictor"], "shift_predictor")
     #shift_predictor = ShiftPredictor(emb_dim=embed_dim, hidden_dim=512)
@@ -184,11 +195,20 @@ def build_models(args, device, n_classes=1000):
             )
     #head = nn.Linear(embed_dim, 1000)
     if args.head_dir is not None:
-        head_checkpoint = torch.load(os.path.join(args.head_dir, f"checkpoint_epoch{args.epoch_head}.pt"),
-                            map_location="cpu")
+        try:
+            head_checkpoint = torch.load(os.path.join(args.head_dir, f"checkpoint_epoch{args.epoch_head}.pt"),
+                                map_location="cpu")
+            head[0].load_state_dict(norm_ref.state_dict())
+            head[1].load_state_dict(head_checkpoint["classifier"])
+        except:
+            head_checkpoint = torch.load(args.head_dir, map_location="cpu")
+            state_dict = head_checkpoint["classifier"]
+            missing, unexpected = head.load_state_dict(state_dict, strict=False)
+            print("➡️ Poids chargés (linear_head).")
+            print("❗ Paramètres manquants :", missing)
+            print("⚠️ Paramètres inattendus :", unexpected)
         #load_state(head, head_checkpoint["classifier"], "z_linear_head")
-        head[0].load_state_dict(norm_ref.state_dict())
-        head[1].load_state_dict(head_checkpoint["classifier"])
+        
     else:
         load_state(head, ist_checkpoint.get("linear_head", ist_checkpoint), "linear_head", strict=True)
         #head.load_state_dict(os.path.join(args.head_dir, f"checkpoint_epoch{args.epoch_head}.pt"),
@@ -263,7 +283,7 @@ def evaluate_saccade(args, teacher, norm_ref, shift_predictor, ist_transformer, 
         # 5. précisions
         correct["center"] += (logits_center.argmax(1) == labels).sum().item()
         correct["saccade"] += (logits_sacc.argmax(1) == labels).sum().item()
-        correct["total"] += ((logits_center + logits_sacc + logits_star).argmax(1) == labels).sum().item()
+        correct["total"] += ((logits_center + logits_sacc).argmax(1) == labels).sum().item()
         n += B
 
         s = summary()
@@ -313,31 +333,47 @@ def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(device)
 
-    args.ORIG = True
-    args.FLAT = True
+    args.ORIG = False
+    args.FLAT = False
 
     if args.ORIG:
         args.model_dir = None
         if args.FLAT:
+            args.features_path = "data/Imagenet_Z_orig_flat"
             args.ist_dir = "../checkpoints/260930_W_sab2__a1e-05_d3e-06_mask0.2_POS_SUP_SMOOTH0.8_INDEX_RESID_SKIP_ORIG_FLAT_t15_space"
             args.shift_dir = "../checkpoints/260930_SHIFT__a3e-06_ORIG_FLAT"
-            args.features_path = "data/Imagenet_Z_orig_flat"
             args.head_dir = "../checkpoints/checkpoints_260929_EMA_Xattn_linear_head_flat"
             args.out_path = "teacher_one_saccade_forward_ORIG_SHIFT.pt"
         else:
             #args.ist_dir = "../checkpoints/260925_W_sab2__a1e-05_d3e-06_mask0.2_POS_SUP_SMOOTH0.5_INDEX_SYNSET4_RESID_SKIP_ORIG_t15_space"
             #args.n_classes = 112
+            args.features_path = "data/Imagenet_Z_orig"
             args.ist_dir = "../checkpoints/260926_W_sab2__a1e-05_d3e-06_mask0.2_POS_SUP_SMOOTH0.8_INDEX_RESID_SKIP_ORIG_t15_space"
             args.shift_dir = "../checkpoints/260924_SHIFT__a3e-06_ORIG"
-            args.features_path = "data/Imagenet_Z_orig"
             args.head_dir = "../checkpoints/checkpoints_260414_base_1_view"
             args.out_path = "teacher_one_saccade_forward_ORIG.pt"
     else:
-        args.features_path = "data/Imagenet_grid_Z"
-        args.ist_dir = "../checkpoints/260926_W_sab2__a1e-05_d3e-06_mask0.2_POS_SUP_GRID_SMOOTH0.5_INDEX_SYNSET4_RESID_SKIP_t40_space"
-        args.n_classes = 110
-        args.k_ctx = 30
-        args.out_path = "teacher_one_saccade_forward_GRID.pt"
+        if args.FLAT:
+            args.features_path = "data/Imagenet_Z_flat"
+            args.model_dir = "../checkpoints/checkpoints_teacher_student_flat/20261022_checkpoint.pt"
+            args.ist_dir = "../checkpoints/261117_W_sab2__a1e-05_d3e-06_mask0.2_POS_SUP_SMOOTH0.5_INDEX_SYNSET4_RESID_SKIP_FLAT_t15_space"
+            args.shift_dir = "../checkpoints/checkpoints_teacher_student_flat/20261022_shift_predictor_20261109_checkpoint.pt"
+            #args.shift_dir = "../checkpoints/261114_SHIFT__a3e-06_FLAT"
+            args.head_dir = "../checkpoints/checkpoints_teacher_student_flat/20261022_linear_head_20261026_checkpoint.pt"
+            args.n_classes = 112
+            args.k_ctx = 30
+            args.out_path = "teacher_one_saccade_forward_FLAT.pt"
+        else:
+            #args.features_path = "data/Imagenet_grid_Z"
+            #args.ist_dir = "../checkpoints/260926_W_sab2__a1e-05_d3e-06_mask0.2_POS_SUP_GRID_SMOOTH0.5_INDEX_SYNSET4_RESID_SKIP_t40_space"
+            args.features_path = "data/Imagenet_Z"
+            args.model_dir = "../checkpoints/checkpoints_teacher_student/20261016_checkpoint.pt"
+            args.ist_dir = "../checkpoints/261122_W_sab2__a1e-05_d3e-06_mask0.2_POS_SUP_SMOOTH0.5_INDEX_SYNSET4_RESID_SKIP_t15_space"
+            args.shift_dir = "../checkpoints/checkpoints_teacher_student/20261016_shift_predictor_20261030_checkpoint.pt"
+            args.head_dir = "../checkpoints/checkpoints_teacher_student/20261016_linear_head_20261021_checkpoint.pt"
+            args.n_classes = 109
+            args.k_ctx = 30
+            args.out_path = "teacher_one_saccade_forward.pt"
 
     if args.FLAT:
         transform = transforms.Compose([

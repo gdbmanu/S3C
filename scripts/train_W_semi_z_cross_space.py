@@ -66,7 +66,7 @@ n_probes = 3
 
 grid = False
 orig = False
-flat = True
+flat = False
 
 curriculum = False
 finetune = False
@@ -330,17 +330,19 @@ if pos_supervised:
             z_linear_head_dir = "../checkpoints/checkpoints_260414_EMA_Xattn_1_view"
             checkpoint_path = os.path.join(z_linear_head_dir, f"checkpoint_epoch20.pt")  
     else:
-        if flat:
-            z_linear_head = nn.Sequential(
+        z_linear_head = nn.Sequential(
                     nn.LayerNorm(embed_dim),                  
                     nn.Linear(embed_dim, 1000),
                 )
+        if flat:
             z_linear_head_dir = "../checkpoints/checkpoints_teacher_student_flat"
             checkpoint_path = os.path.join(z_linear_head_dir, f"20261022_linear_head_20261026_checkpoint.pt")  
         else:
-            z_linear_head = nn.Linear(embed_dim, 1000)
-            z_linear_head_dir = "../checkpoints/checkpoints_260414_EMA_Xattn_1_view"
-            checkpoint_path = os.path.join(z_linear_head_dir, f"checkpoint_epoch20.pt")  
+            #z_linear_head = nn.Linear(embed_dim, 1000)
+            #z_linear_head_dir = "../checkpoints/checkpoints_260414_EMA_Xattn_1_view"
+            z_linear_head_dir = "../checkpoints/checkpoints_teacher_student"
+            #checkpoint_path = os.path.join(z_linear_head_dir, f"checkpoint_epoch20.pt")  
+            checkpoint_path = os.path.join(z_linear_head_dir, f"20261016_linear_head_20261021_checkpoint.pt")  
     
     checkpoint = torch.load(checkpoint_path, map_location="cpu")
     # Vérifie les clés disponibles
@@ -378,12 +380,14 @@ if pos_supervised:
             checkpoint = torch.load(checkpoint_path, map_location="cpu")
             state_dict = checkpoint["shift_predictor"]
         else:
-            mlp_shift = ShiftPredictor(emb_dim=embed_dim, hidden_dim=512)
-            epoch = 20
-            mlp_dir = "../checkpoints/checkpoints_EMA_Xattn_260416"
-            checkpoint_path = os.path.join(mlp_dir, f"checkpoint_epoch{epoch}.pt")  # exemple
+            mlp_shift = ShiftPredictor2(emb_dim=embed_dim, hidden_dim=512)
+            #epoch = 20
+            #mlp_dir = "../checkpoints/checkpoints_EMA_Xattn_260416"
+            mlp_dir = "../checkpoints/checkpoints_teacher_student"
+            #checkpoint_path = os.path.join(mlp_dir, f"checkpoint_epoch{epoch}.pt")  # exemple
+            checkpoint_path = os.path.join(mlp_dir, "20261016_shift_predictor_20261030_checkpoint.pt")  
             checkpoint = torch.load(checkpoint_path, map_location="cpu")
-            state_dict = checkpoint["mlp"]
+            state_dict = checkpoint["shift_predictor"]
     
     # --- Chargement dans le modèle ---
     if True:
