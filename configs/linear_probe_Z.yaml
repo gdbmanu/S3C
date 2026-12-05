@@ -1,0 +1,39 @@
+# configs/linear_probe_Z.yaml -- tête linéaire (classification ImageNet) sur des [CLS] pré-enregistrés
+# Les z sont lus dans data.z_dir/{train,val}/<classe>/<image>.pt
+# (format de generate_z_database.py : {"zs": (n_vues, D) float16, "xs": (n_vues,), "ys": (n_vues,)}).
+# Aucun calcul par le teacher : il a servi à générer la base. teacher.run ne sert qu'à nommer les fichiers.
+# Paramètres de la tête et de l'optimisation : ceux de linear_probe_flat.yaml (train_linear_head.py).
+defaults:
+  - base
+
+teacher:
+  run: "20261105"                # run du teacher ablat (sans L3) -> fichiers 20261105_linear_head_<date>_*
+
+data:
+  z_dir: data/Imagenet_Z_ablat   # doit contenir train/ et val/
+  num_workers: 16
+
+training:
+  num_classes: 1000
+  # ── LayerNorm en tête de la sonde (z enregistrés SANS norme, cf. generate_z_database.py) ──
+  # frozen_dino : LayerNorm de DINO pré-entraîné, gelée (même protocole que les autres têtes linéaires)
+  # trainable   : LayerNorm initialisée à neuf et entraînée avec la projection (pas de poids DINO à charger)
+  # none        : pas de LayerNorm
+  norm: frozen_dino
+  # ── SGD ──
+  batch_size: 256
+  epochs: 20
+  lr: 0.01
+  momentum: 0.9
+  weight_decay: 1.0e-4
+  nesterov: true
+  warmup_epochs: 5             # warmup linéaire puis cosinus, avancé une fois par epoch
+  warmup_start_factor: 0.1
+  # ── suivi ──
+  log_interval: 100
+  val_batches: 20              # checks intermédiaires (une vue au hasard par image)
+  final_full_val: true         # test final sur toute la base (ligne batch = -1)
+  checkpoint_every: 5          # epochs
+  seed: 0
+  save_dir: ../checkpoints/checkpoints_teacher_student_ablat
+  run_name: null               # null -> date AAAAMMJJ
