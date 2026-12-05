@@ -80,6 +80,71 @@ class ShiftZoomUplet:
 
 
 
+class FastShiftZoomUplet(ShiftZoomUplet):
+    """ShiftZoomUplet avec le zoom calculé une seule fois par image.
+
+    ShiftZoomUplet.shift_zoom ré-agrandit l'image entière (bicubique, x zoom) pour CHACUNE des vues,
+    alors que le zoom est le même pour toutes : ~4x plus lent que nécessaire côté CPU.
+    Ici : un seul resize, puis découpe des vues. Résultat identique pixel à pixel (même tirage
+    aléatoire, même découpe, même padding reflect) -- vérifiable avec check_fast_shift_zoom().
+    """
+
+    @classmethod
+    def from_ref(cls, ref):
+        return cls(zoom=ref.zoom, std=ref.std, n_uplet=ref.n_uplet, start_center=ref.start_center)
+
+    def __call__(self, img, views_list=None):
+        w, h = img.size
+        size_ref = min(w, h)
+        w_zoomed, h_zoomed = int(w * self.zoom), int(h * self.zoom)
+        zoomed_ref = min(w_zoomed, h_zoomed)
+        img_zoomed = FF.resize(img, (h_zoomed, w_zoomed), interpolation=Image.BICUBIC)   # une seule fois
+
+        if views_list is None:
+            coords = []
+            for i in range(self.n_uplet):
+                if self.start_center and i == 0:
+                    sx, sy = [0, 0]
+                else:
+                    sx, sy = np.random.normal(0, self.std, 2)
+                    sx, sy = float(np.clip(sx, -1, 1)), float(np.clip(sy, -1, 1))
+                coords.append((sx, sy))
+        else:
+            coords = views_list
+
+        views = []
+        for sx, sy in coords:
+            cx = w_zoomed / 2 + zoomed_ref * sx / 2
+            cy = h_zoomed / 2 + zoomed_ref * sy / 2
+            left, top = int(cx - size_ref / 2), int(cy - size_ref / 2)
+            right, bottom = left + size_ref, top + size_ref
+            pl, pt = max(0, -left), max(0, -top)
+            pr, pb = max(0, right - w_zoomed), max(0, bottom - h_zoomed)
+            src = img_zoomed
+            if any([pl, pt, pr, pb]):
+                src = FF.pad(img_zoomed, (pl, pt, pr, pb), padding_mode='reflect')
+            left += pl
+            top += pt
+            views.append((src.crop((left, top, left + size_ref, top + size_ref)), sx, sy, self.zoom))
+        return views
+
+
+def check_fast_shift_zoom(images, zoom=1.5, std=0.3, n_uplet=30, seed=0):
+    """Vérifie que FastShiftZoomUplet produit exactement les mêmes vues que ShiftZoomUplet.
+    images : itérable d'images PIL (quelques-unes suffisent). Lève RuntimeError sinon."""
+    ref = ShiftZoomUplet(zoom=zoom, std=std, n_uplet=n_uplet, start_center=False)
+    fast = FastShiftZoomUplet.from_ref(ref)
+    n = 0
+    for k, img in enumerate(images):
+        np.random.seed(seed + k); v_ref = ref(img)
+        np.random.seed(seed + k); v_fast = fast(img)
+        for (a, xa, ya, _), (b, xb, yb, _) in zip(v_ref, v_fast):
+            if (xa, ya) != (xb, yb) or not np.array_equal(np.asarray(a), np.asarray(b)):
+                raise RuntimeError("FastShiftZoomUplet diffère de ShiftZoomUplet : ne pas l'utiliser")
+        n += 1
+    print(f"✅ FastShiftZoomUplet identique à ShiftZoomUplet ({n} images x {n_uplet} vues)")
+
+
 class ShiftZoomGrid(ShiftZoomUplet):
     def __init__(self, zoom=1.5, n_grid=11):
         # n_uplet = n_grid² mais on n'utilise pas le tirage aléatoire

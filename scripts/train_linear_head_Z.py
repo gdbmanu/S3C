@@ -67,8 +67,8 @@ def main():
     loader_kw = dict(batch_size=t["batch_size"], num_workers=d["num_workers"], pin_memory=True)
     train_loader = DataLoader(train_set, shuffle=True, **loader_kw)
     val_loader = DataLoader(val_set, shuffle=True, **loader_kw)   # shuffle : les checks intermédiaires couvrent toutes les classes
-    n_views = train_set[0][0].shape[0]
-    print(f"Base Z : {len(train_set)} images (train), {len(val_set)} (val), {n_views} vues par image")
+    n_views, n_views_val = train_set[0][0].shape[0], val_set[0][0].shape[0]
+    print(f"Base Z : {len(train_set)} images (train, {n_views} vues), {len(val_set)} (val, {n_views_val} vues)")
 
     def random_view(zs):
         """Une vue tirée au hasard par image : (B, n_vues, D) -> (B, D)."""
@@ -166,7 +166,7 @@ def main():
     if t["final_full_val"]:
         val_loss, val_top1 = evaluate(all_views=True)
         print(f"Test complet : loss={val_loss:.4f} | top-1={val_top1:.2f}% "
-              f"({len(val_set)} images x {n_views} vues)")
+              f"({len(val_set)} images x {n_views_val} vues)")
         for k, v in zip(history, (t["epochs"], -1, float("nan"), val_loss, val_top1)):
             history[k].append(v)
     save(t["epochs"] - 1, len(train_loader))

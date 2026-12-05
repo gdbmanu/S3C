@@ -23,7 +23,7 @@ from pathlib import Path
 from s3c.models.foveated_vit import FoveatedMultiViT, build_flat_pos_embed
 from s3c.models.heads import FovealSetTransformer
 from s3c.data.datasets import FoveatedUpletDataset, make_dataloader
-from s3c.data.transforms import ShiftZoomUplet, FoveatedPyramidTransform
+from s3c.data.transforms import ShiftZoomUplet, FoveatedPyramidTransform, FastShiftZoomUplet, check_fast_shift_zoom
 
 import timm
 
@@ -35,13 +35,17 @@ from tqdm import tqdm
 # --- Configuration générale ---
 # data_dir = val_dir = "/home/INT/dauce.e/data/Imagenet_full/val"   # Imagenet Validation set
 batch_size = 56
-num_workers = 12
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+num_workers = 32                # BRAIN-LID-008 : 24 cœurs / 48 threads ; le goulot est CPU (décodage JPEG + vues)
+if not torch.cuda.is_available():
+    raise RuntimeError("CUDA indisponible (pilote NVIDIA ? cf. nvidia-smi) : génération sur CPU beaucoup trop lente")
+device = torch.device("cuda")
 
 resolution = 128
 embed_dim = 768
 
 n_uplet = 30
+overwrite = False               # True : réécrit les .pt existants (pas besoin de rm -r) ;
+                                # False : les saute (reprise après interruption)
 
 
 # Monter le dossier distant
@@ -123,6 +127,10 @@ def generate_embeddings(model, split, dataset_raw, output_dir,
         random_levels=False,   # image complète (défaut True = niveaux de dégradation aléatoires)
     )
      
+    # zoom calculé une fois par image au lieu d'une fois par vue (~4x plus rapide, vues identiques)
+    if type(dataset.shiftzoom_transform) is ShiftZoomUplet:
+        dataset.shiftzoom_transform = FastShiftZoomUplet.from_ref(dataset.shiftzoom_transform)
+
     loader  = DataLoader(
         dataset,
         batch_size  = batch_size,
@@ -151,20 +159,22 @@ def generate_embeddings(model, split, dataset_raw, output_dir,
                 z = model.forward_features(imgs)[:,0,:]    # (B* n_sac, D)
         z = z.view(B, n_uplet, embed_dim)
 
+        z = z.half().cpu()     # un seul transfert GPU -> CPU pour tout le batch
+
         # sauvegarder chaque embedding dans un dossier séparé
         for i, rel_path in enumerate(rel_paths):
             out_path = out_root / rel_path
             out_path = out_path.with_suffix(".pt")    # remplace .JPEG par .pt
 
             # skip si déjà généré (reprise après interruption)
-            if out_path.exists():
+            if not overwrite and out_path.exists():
                 skipped += 1
                 continue
 
             out_path.parent.mkdir(parents=True, exist_ok=True)
             # Sauvegarder z[i], xs[i], et ys[i] dans un dictionnaire
             data_to_save = {
-                "zs": z[i].half().cpu(),
+                "zs": z[i].clone(),     # clone : ne sérialiser que cette image
                 "xs": xs[i].cpu(),  # 
                 "ys": ys[i].cpu(),  # 
             }
@@ -251,8 +261,15 @@ def generate_embeddings(model, split, dataset_raw, output_dir,
 if __name__ == "__main__":
     # charger modèle
 
-    for split, dataset_raw in [("train", train_dataset_raw),
-                               ("val",   val_dataset_raw)]:
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+    check_fast_shift_zoom([val_dataset_raw[k][0] for k in range(0, len(val_dataset_raw), len(val_dataset_raw) // 5)][:5],
+                          zoom=zoom, std=std, n_uplet=n_uplet)
+
+    # val d'abord (petit, sert aux tests), puis train
+    for split, dataset_raw in [("val",   val_dataset_raw),
+                               ("train", train_dataset_raw),
+                               ]:
         generate_embeddings(
             model           = model,       # FoveatedMultiViT déjà chargé
             split           = split,

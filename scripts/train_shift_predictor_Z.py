@@ -68,14 +68,14 @@ def main():
     loader_kw = dict(batch_size=t["batch_size"], num_workers=d["num_workers"], pin_memory=True)
     train_loader = DataLoader(train_set, shuffle=True, **loader_kw)
     val_loader = DataLoader(val_set, shuffle=True, **loader_kw)
-    n_views = train_set[0][0].shape[0]
-    print(f"Base Z : {len(train_set)} images (train), {len(val_set)} (val), {n_views} vues par image")
+    n_views, n_views_val = train_set[0][0].shape[0], val_set[0][0].shape[0]
+    print(f"Base Z : {len(train_set)} images (train, {n_views} vues), {len(val_set)} (val, {n_views_val} vues)")
 
     def make_pairs(zs, xs, ys, n_pairs=1):
         """n_pairs paires de vues distinctes par image (disjointes), tirées au hasard.
         Retourne z1, z2 (B*n_pairs, D) et la cible a = pos(vue 2) - pos(vue 1) (B*n_pairs, 2)."""
         B = zs.shape[0]
-        perm = torch.rand(B, n_views, device=zs.device).argsort(dim=1)[:, : 2 * n_pairs]
+        perm = torch.rand(B, zs.shape[1], device=zs.device).argsort(dim=1)[:, : 2 * n_pairs]   # n_vues du split
         i1, i2 = perm[:, 0::2], perm[:, 1::2]                       # (B, n_pairs)
         rows = torch.arange(B, device=zs.device).unsqueeze(1)
         z1, z2 = zs[rows, i1].flatten(0, 1), zs[rows, i2].flatten(0, 1)
@@ -154,8 +154,8 @@ def main():
     # (n_views // 2 paires par image ; même espérance qu'une paire aléatoire, variance bien plus faible)
     if t["final_full_val"]:
         torch.manual_seed(t["seed"])
-        val_loss = evaluate(n_pairs=n_views // 2)
-        print(f"Test complet : MSE = {val_loss:.5f} ({len(val_set)} images x {n_views // 2} paires)")
+        val_loss = evaluate(n_pairs=n_views_val // 2)
+        print(f"Test complet : MSE = {val_loss:.5f} ({len(val_set)} images x {n_views_val // 2} paires)")
         for k, v in zip(history, (t["epochs"], -1, float("nan"), val_loss)):
             history[k].append(v)
     save(t["epochs"] - 1, len(train_loader))

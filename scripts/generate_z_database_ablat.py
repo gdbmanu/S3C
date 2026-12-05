@@ -23,7 +23,7 @@ from pathlib import Path
 from s3c.models.foveated_vit import FoveatedMultiViT, build_foveated_pos_embed
 from s3c.models.heads import FovealSetTransformer
 from s3c.data.datasets import FoveatedUpletDataset, FoveatedGridDataset, make_dataloader
-from s3c.data.transforms import ShiftZoomUplet, FoveatedPyramidTransform
+from s3c.data.transforms import ShiftZoomUplet, FoveatedPyramidTransform, FastShiftZoomUplet, check_fast_shift_zoom
 
 import timm
 
@@ -44,7 +44,11 @@ resolution = 128
 embed_dim = 768
 
 n_uplet = 30                    # vues par image (la tête linéaire n'en tire qu'une par image et par epoch)
+overwrite = False               # True : réécrit les .pt existants (pas besoin de rm -r) ;
+                                # False : les saute (reprise après interruption)
 train_per_class = None          # None = tout le train ; ex. 300 -> 300 images par classe (~4x plus rapide)
+n_uplet_train = 10              # vues par image pour le train (None = n_uplet). Le coût est GPU (~46 GFLOP/vue) :
+                                # 10 vues -> ~3x plus rapide ; la tête linéaire tire 1 vue/image/epoch (20 epochs)
 grid = False
 orig = False
 n_grid = 11
@@ -125,64 +129,6 @@ for param in model.parameters():
 train_dataset_raw   = datasets.ImageFolder(train_dir, transform=None)
 val_dataset_raw   = datasets.ImageFolder(val_dir, transform=None)
 
-# ── accélération : zoom calculé une seule fois par image ─────────────────
-# ShiftZoomUplet.shift_zoom ré-agrandit l'image entière (bicubique x1.5) pour CHACUNE des n_uplet vues,
-# alors que le zoom est le même pour toutes : ~4x plus lent que nécessaire côté CPU.
-# FastShiftZoomUplet fait le resize une fois puis découpe les vues : résultat identique pixel à pixel
-# (même tirage aléatoire, même découpe, même padding reflect) -- vérifié par check_fast_shift_zoom().
-from torchvision.transforms import functional as FF
-
-class FastShiftZoomUplet(ShiftZoomUplet):
-    def __call__(self, img, views_list=None):
-        w, h = img.size
-        size_ref = min(w, h)
-        w_zoomed, h_zoomed = int(w * self.zoom), int(h * self.zoom)
-        zoomed_ref = min(w_zoomed, h_zoomed)
-        img_zoomed = FF.resize(img, (h_zoomed, w_zoomed), interpolation=Image.BICUBIC)   # une seule fois
-
-        if views_list is None:
-            coords = []
-            for i in range(self.n_uplet):
-                if self.start_center and i == 0:
-                    sx, sy = [0, 0]
-                else:
-                    sx, sy = np.random.normal(0, self.std, 2)
-                    sx, sy = float(np.clip(sx, -1, 1)), float(np.clip(sy, -1, 1))
-                coords.append((sx, sy))
-        else:
-            coords = views_list
-
-        views = []
-        for sx, sy in coords:
-            cx = w_zoomed / 2 + zoomed_ref * sx / 2
-            cy = h_zoomed / 2 + zoomed_ref * sy / 2
-            left, top = int(cx - size_ref / 2), int(cy - size_ref / 2)
-            right, bottom = left + size_ref, top + size_ref
-            pl, pt = max(0, -left), max(0, -top)
-            pr, pb = max(0, right - w_zoomed), max(0, bottom - h_zoomed)
-            src = img_zoomed
-            if any([pl, pt, pr, pb]):
-                src = FF.pad(img_zoomed, (pl, pt, pr, pb), padding_mode='reflect')
-            left += pl
-            top += pt
-            views.append((src.crop((left, top, left + size_ref, top + size_ref)), sx, sy, self.zoom))
-        return views
-
-
-def check_fast_shift_zoom(dataset_raw, n_images=5, seed=0):
-    """Vérifie que FastShiftZoomUplet produit exactement les mêmes vues que ShiftZoomUplet."""
-    ref = ShiftZoomUplet(zoom=zoom, std=std, n_uplet=n_uplet, start_center=False)
-    fast = FastShiftZoomUplet(zoom=zoom, std=std, n_uplet=n_uplet, start_center=False)
-    for k in range(n_images):
-        img, _ = dataset_raw[k * 997 % len(dataset_raw)]
-        np.random.seed(seed + k); v_ref = ref(img)
-        np.random.seed(seed + k); v_fast = fast(img)
-        for (a, xa, ya, _), (b, xb, yb, _) in zip(v_ref, v_fast):
-            if (xa, ya) != (xb, yb) or not np.array_equal(np.asarray(a), np.asarray(b)):
-                raise RuntimeError("FastShiftZoomUplet diffère de ShiftZoomUplet : ne pas l'utiliser")
-    print(f"✅ FastShiftZoomUplet identique à ShiftZoomUplet ({n_images} images x {n_uplet} vues)")
-
-
 # ── fonction principale ───────────────────────────────────────────────────
 @torch.no_grad()
 def generate_embeddings(model, split, dataset_raw, output_dir,
@@ -203,8 +149,6 @@ def generate_embeddings(model, split, dataset_raw, output_dir,
             path=True,
             random_levels=False,   # image complète (défaut True = niveaux de dégradation aléatoires)
         )
-        dataset.shiftzoom_transform = FastShiftZoomUplet(zoom=zoom, std=std, n_uplet=n_sac,
-                                                         start_center=False)
         if split == "train" and train_per_class is not None:
             counts, kept = {}, []
             for path, label in dataset.base.samples:
@@ -242,6 +186,10 @@ def generate_embeddings(model, split, dataset_raw, output_dir,
     )'''
 
      
+    # zoom calculé une fois par image au lieu d'une fois par vue (~4x plus rapide, vues identiques)
+    if type(dataset.shiftzoom_transform) is ShiftZoomUplet:
+        dataset.shiftzoom_transform = FastShiftZoomUplet.from_ref(dataset.shiftzoom_transform)
+
     loader  = DataLoader(
         dataset,
         batch_size  = batch_size,
@@ -265,7 +213,7 @@ def generate_embeddings(model, split, dataset_raw, output_dir,
             out_path = out_path.with_suffix(".pt")    # remplace .JPEG par .pt
 
             # skip si déjà généré (reprise après interruption)
-            if out_path.exists():
+            if not overwrite and out_path.exists():
                 skipped += 1
                 print(f'{out_path} skip')
                 skip = True
@@ -311,9 +259,14 @@ def generate_embeddings(model, split, dataset_raw, output_dir,
 if __name__ == "__main__":
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
-    check_fast_shift_zoom(val_dataset_raw)
 
     # val d'abord (petit, sert aux deux tests), puis train
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+    check_fast_shift_zoom([val_dataset_raw[k][0] for k in range(0, len(val_dataset_raw), len(val_dataset_raw) // 5)][:5],
+                          zoom=zoom, std=std, n_uplet=n_uplet)
+
+    # val d'abord (petit, sert aux tests), puis train
     for split, dataset_raw in [("val",   val_dataset_raw),
                                ("train", train_dataset_raw),
                                ]:
@@ -322,7 +275,7 @@ if __name__ == "__main__":
             split           = split,
             dataset_raw     = dataset_raw,
             output_dir      = save_dir,
-            n_sac           = n_uplet,
+            n_sac           = n_uplet if split == "val" or n_uplet_train is None else n_uplet_train,
             zoom            = zoom,
             std             = std,
             batch_size      = batch_size,
