@@ -2189,24 +2189,25 @@ class WhatTransformer(nn.Module):
         self.label_mask = label_mask
         self.skip_ff_l = skip_ff_l
 
-    def forward(self, views, labels):
+    def forward(self, views, labels, n_targets=1):
         B = views.size(0)
+        if labels is not None and labels.dim() == 1:
+            labels = labels.unsqueeze(1)          # (B,) -> (B, 1), ancien format accepté
 
-        # LABELS pre-processing (B, emb_dim)
-        if labels is not None and self.training and self.label_mask > 0.:
-            mask   = torch.rand(B, device=views.device) < self.label_mask
-            l_emb  = self.label_embedding(labels)  # (B, emb_dim)
-            cls_   = self.cls_token.expand(B, -1, -1).squeeze(1)
-            l_emb  = torch.where(mask.unsqueeze(1), cls_, l_emb)
-        elif labels is not None:
-            l_emb = self.label_embedding(labels)  # (B, emb_dim)
+        # LABELS pre-processing -> (B, T, emb_dim)
+        if labels is not None:
+            l_emb = self.label_embedding(labels)                       # (B, T, emb_dim)
+            if self.training and self.label_mask > 0.:
+                mask  = torch.rand(labels.shape, device=views.device) < self.label_mask   # (B, T)
+                cls_  = self.cls_token.expand(B, labels.size(1), -1)                      # (B, T, emb_dim)
+                l_emb = torch.where(mask.unsqueeze(-1), cls_, l_emb)
         else:
-            l_emb  = self.cls_token.expand(B, -1, -1).squeeze(1)   
+            l_emb = self.cls_token.expand(B, n_targets, -1)            # (B, T, emb_dim)
+
         if self.skip_ff_l:
-            #l_emb = self.pre_norm_l(l_emb).unsqueeze(1) 
-            l_emb = self.pre_norm_l(self.smooth_drop(l_emb)).unsqueeze(1) 
-        else: 
-            l_emb = self.pre_norm_l(self.pre_l_ffn(l_emb)).unsqueeze(1) 
+            l_emb = self.pre_norm_l(self.smooth_drop(l_emb))           
+        else:
+            l_emb = self.pre_norm_l(self.pre_l_ffn(l_emb))
             
 
         # MAIN LOOP

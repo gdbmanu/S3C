@@ -34,7 +34,7 @@ class FoveatedUpletDataset(torch.utils.data.Dataset):
                  random_levels=True, 
                  fixed_level=None):                 
 
-        self.base = datasets.ImageFolder(base_folder, transform=None)
+        self.base = datasets.ImageFolder(base_folder.root, transform=None)
         self.shiftzoom_transform = ShiftZoomUplet(zoom=zoom, std=std,
                                                   n_uplet=n_uplet,
                                                   start_center=start_center)
@@ -46,6 +46,7 @@ class FoveatedUpletDataset(torch.utils.data.Dataset):
         else:
             raise ValueError(f"transform doit valoir 'fovea' ou 'flat', reçu : {transform!r}")
         
+        self.n_levels = n_levels
         self.random_levels = random_levels
         self.fixed_level = fixed_level
         if fixed_level is not None and not 0 <= fixed_level < self.n_levels:
