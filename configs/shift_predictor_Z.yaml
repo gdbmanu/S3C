@@ -30,5 +30,5 @@ training:
   final_full_val: true         # validation sur toute la base de test à la fin (ligne batch = -1)
   checkpoint_every: 10         # epochs
   seed: 0
-  save_dir: ../checkpoints/teacher_student_ablat
+  save_dir: ../checkpoints/checkpoints_teacher_student_ablat
   run_name: null               # null -> date AAAAMMJJ
