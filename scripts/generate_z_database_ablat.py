@@ -139,14 +139,16 @@ def generate_embeddings(model, split, dataset_raw, output_dir,
             std=std,
             start_center=False, 
             n_uplet=n_sac,
-            path=True
+            path=True,
+            random_levels=False,   # image complète (défaut True = niveaux de dégradation aléatoires)
         )
     else:
         dataset = FoveatedGridDataset(
             base_folder=dataset_raw, # ImageFolder
             zoom=zoom,
             n_grid=n_grid,
-            path=True
+            path=True,
+            random_levels=False,   # image complète (défaut True = niveaux de dégradation aléatoires)
         )
 
     from torch.utils.data import Subset

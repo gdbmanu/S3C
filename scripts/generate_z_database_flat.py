@@ -139,7 +139,8 @@ def generate_embeddings(model, split, dataset_raw, output_dir,
         n_uplet=n_sac,
         transform=transform,
         start_center=False, 
-        path=True
+        path=True,
+        random_levels=False,   # image complète (défaut True = niveaux de dégradation aléatoires)
     )
      
     loader  = DataLoader(
@@ -162,12 +163,13 @@ def generate_embeddings(model, split, dataset_raw, output_dir,
     for batch_idx, (imgs, xs, ys, zooms, labels, rel_paths) in enumerate(tqdm(loader)):
         # imgs : (B, n_sac, 3, H, W)
         imgs = imgs.to(device)
-        imgs = imgs.view(batch_size*n_uplet, 3, resolution, resolution)
+        B = imgs.shape[0]                  # le dernier batch peut être incomplet
+        imgs = imgs.view(B * n_uplet, 3, resolution, resolution)
 
         with torch.cuda.amp.autocast(dtype=amp_dtype):
             with torch.inference_mode():
                 z = model.forward_features(imgs)[:,0,:]    # (B* n_sac, D)
-        z = z.view(batch_size, n_uplet, embed_dim)
+        z = z.view(B, n_uplet, embed_dim)
 
         # sauvegarder chaque embedding dans un dossier séparé
         for i, rel_path in enumerate(rel_paths):
