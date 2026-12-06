@@ -168,6 +168,33 @@ def generate_embeddings(model, split, dataset_raw, output_dir,
             random_levels=False,   # image complète (défaut True = niveaux de dégradation aléatoires)
         )
 
+    out_root = Path(output_dir) / split
+
+    # pré-filtrage : retirer les images dont le .pt est déjà complet AVANT le DataLoader,
+    # sinon les workers décodent quand même chaque JPEG et calculent ses vues (~3 s/batch pour rien).
+    # Le nombre de vues se déduit de la taille du fichier (une seule lecture par taille distincte).
+    if not overwrite and not grid:
+        size_to_n = {}
+        def n_views(p):
+            s = p.stat().st_size
+            if s not in size_to_n:
+                try:
+                    size_to_n[s] = torch.load(p, map_location="cpu")["zs"].shape[0]
+                except Exception:
+                    return 0            # fichier illisible : à régénérer (on ne met pas la taille en cache)
+            return size_to_n[s]
+        todo = []
+        for path, label in tqdm(dataset.base.samples, desc=f"scan {split}"):
+            out_path = (out_root / Path(path).relative_to(dataset.path_root)).with_suffix(".pt")
+            if out_path.exists() and (not complete or n_views(out_path) >= n_sac):
+                continue
+            todo.append((path, label))
+        print(f"  {len(dataset.base.samples) - len(todo)} déjà complets, {len(todo)} à générer/compléter "
+              f"(vues par taille de fichier : {sorted(size_to_n.values())})")
+        dataset.base.samples = todo
+        if not todo:
+            return
+
     from torch.utils.data import Subset
 
     '''# Calculer la taille des 10% finaux
@@ -202,7 +229,6 @@ def generate_embeddings(model, split, dataset_raw, output_dir,
     )
 
     model.eval()
-    out_root = Path(output_dir) / split
     skipped, completed, created = 0, 0, 0
     amp_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() \
                 else torch.float16
@@ -216,9 +242,12 @@ def generate_embeddings(model, split, dataset_raw, output_dir,
             old = None
             if not overwrite and out_path.exists():
                 if complete:
-                    old = torch.load(out_path, map_location="cpu")
-                    if old["zs"].shape[0] >= n_sac:
-                        old = "done"
+                    try:
+                        old = torch.load(out_path, map_location="cpu")
+                        if old["zs"].shape[0] >= n_sac:
+                            old = "done"
+                    except Exception:
+                        old = None      # fichier illisible : régénéré entièrement
                 else:
                     old = "done"
             olds.append(old)
