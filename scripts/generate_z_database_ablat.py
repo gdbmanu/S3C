@@ -46,8 +46,10 @@ embed_dim = 768
 n_uplet = 30                    # vues par image (la tête linéaire n'en tire qu'une par image et par epoch)
 overwrite = False               # True : réécrit les .pt existants (pas besoin de rm -r) ;
                                 # False : les saute (reprise après interruption)
+complete = True                 # True (avec overwrite=False) : un .pt existant qui a moins de n_sac vues est
+                                # complété par de nouvelles vues tirées au hasard, ajoutées après les anciennes
 train_per_class = None          # None = tout le train ; ex. 300 -> 300 images par classe (~4x plus rapide)
-n_uplet_train = 10              # vues par image pour le train (None = n_uplet). Le coût est GPU (~46 GFLOP/vue) :
+n_uplet_train = None            # vues par image pour le train (None = n_uplet). Le coût est GPU (~46 GFLOP/vue) :
                                 # 10 vues -> ~3x plus rapide ; la tête linéaire tire 1 vue/image/epoch (20 epochs)
 grid = False
 orig = False
@@ -201,57 +203,67 @@ def generate_embeddings(model, split, dataset_raw, output_dir,
 
     model.eval()
     out_root = Path(output_dir) / split
-    skipped  = 0
+    skipped, completed, created = 0, 0, 0
     amp_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() \
                 else torch.float16
 
     for batch_idx, (imgs, xs, ys, zooms, labels, rel_paths) in enumerate(tqdm(loader)):
 
-        skip = False
-        for i, rel_path in enumerate(rel_paths):
-            out_path = out_root / rel_path
-            out_path = out_path.with_suffix(".pt")    # remplace .JPEG par .pt
-
-            # skip si déjà généré (reprise après interruption)
+        # état de chaque image du batch : None = à créer, dict = .pt existant à compléter
+        out_paths = [(out_root / rel_path).with_suffix(".pt") for rel_path in rel_paths]
+        olds = []
+        for out_path in out_paths:
+            old = None
             if not overwrite and out_path.exists():
-                skipped += 1
-                print(f'{out_path} skip')
-                skip = True
-                continue
-        if skip:
+                if complete:
+                    old = torch.load(out_path, map_location="cpu")
+                    if old["zs"].shape[0] >= n_sac:
+                        old = "done"
+                else:
+                    old = "done"
+            olds.append(old)
+
+        n_missing = [0 if old == "done" else n_sac if old is None else n_sac - old["zs"].shape[0]
+                     for old in olds]
+        skipped += sum(m == 0 for m in n_missing)
+        n_need = max(n_missing)
+        if n_need == 0:
             continue
 
-        # imgs : (B, n_sac, 3, H, W)
-        imgs = imgs.to(device)
+        # imgs : (B, n_sac, 3, H, W) ; on n'encode que les n_need premières vues (le coût est GPU)
+        imgs = imgs[:, :n_need].to(device)
 
         with torch.cuda.amp.autocast(dtype=amp_dtype):
             with torch.inference_mode():
-                z = model(imgs)    # (B, n_sac, D)
+                z = model(imgs)    # (B, n_need, D)
 
         z = z.half().cpu()     # un seul transfert GPU -> CPU pour tout le batch
 
         # sauvegarder chaque embedding dans un dossier séparé
-        for i, rel_path in enumerate(rel_paths):
-            out_path = out_root / rel_path
-            out_path = out_path.with_suffix(".pt")    # remplace .JPEG par .pt
-
-            # skip si déjà généré (reprise après interruption)
-            '''if out_path.exists():
-                skipped += 1
-                print(f'{out_path} skip')
-                continue'''
+        for i, out_path in enumerate(out_paths):
+            m = n_missing[i]
+            if m == 0:
+                continue
+            new = {
+                "zs": z[i, :m].clone(),     # clone : ne pas sérialiser tout le batch avec la vue
+                "xs": xs[i, :m].cpu(),
+                "ys": ys[i, :m].cpu(),
+            }
+            old = olds[i]
+            if old is None:
+                created += 1
+                data_to_save = new
+            else:
+                completed += 1
+                data_to_save = {k: torch.cat([old[k], new[k].to(old[k].dtype)]) for k in ("zs", "xs", "ys")}
 
             out_path.parent.mkdir(parents=True, exist_ok=True)
-            # Sauvegarder z[i], xs[i], et ys[i] dans un dictionnaire
-            data_to_save = {
-                "zs": z[i].clone(),     # clone : ne pas sérialiser tout le batch avec la vue
-                "xs": xs[i].cpu(),  # 
-                "ys": ys[i].cpu(),  # 
-            }
+            # écriture atomique : une interruption ne laisse jamais un .pt tronqué
+            tmp_path = out_path.with_suffix(".pt.tmp")
+            torch.save(data_to_save, tmp_path)
+            os.replace(tmp_path, out_path)
 
-            torch.save(data_to_save, out_path)
-
-    print(f"  Terminé — {skipped} fichiers déjà existants ignorés.")
+    print(f"  Terminé — {created} créés, {completed} complétés, {skipped} déjà complets.")
 
 
 
