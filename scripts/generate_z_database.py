@@ -35,6 +35,10 @@ Nom de la base (dans data/, sauf --save-dir) : déduit du nom du yaml, avec
   teacher_student.yaml       -> Imagenet_Z        (--orig : Imagenet_Z_orig)
   teacher_student_flat.yaml  -> Imagenet_Z_flat   (--orig : Imagenet_Z_orig_flat)
   teacher_student_XXX.yaml   -> Imagenet_Z_XXX    (--orig : Imagenet_Z_orig_XXX)
+--timestamp ajoute le run_name du checkpoint (sa date), pour ne pas confondre
+deux modèles entraînés avec le même yaml :
+  teacher_student.yaml + 2026_11_25_checkpoint.pt -> Imagenet_Z_2026_11_25
+  python generate_z_database.py --config ../configs/teacher_student.yaml --timestamp training.run_name=2026_11_25
 
 Format : un fichier <base>/<split>/<synset>/<image>.pt par image, dict
 {"zs": (n, 768) float16, "xs": (n,), "ys": (n,)} (vecteurs [CLS] sans
@@ -77,6 +81,9 @@ def parse_args():
                    help="checkpoint explicite (défaut : training.run_name, sinon le plus récent "
                         "*_checkpoint.pt de training.save_dir)")
     p.add_argument("--save-dir", default=None, help="dossier de la base (défaut : déduit du nom du yaml)")
+    p.add_argument("--timestamp", action="store_true",
+                   help="ajouter au nom de la base le run_name du checkpoint "
+                        "(2026_11_25_checkpoint.pt -> Imagenet_Z_2026_11_25)")
     p.add_argument("--splits", nargs="+", default=["val", "train"], choices=["val", "train"],
                    help="val d'abord (petit, sert aux tests), puis train")
     p.add_argument("--n-uplet", type=int, default=30, help="vues par image")
@@ -111,7 +118,8 @@ def find_checkpoint(training_cfg):
     save_dir = Path(os.path.expanduser(training_cfg["save_dir"]))
     if training_cfg.get("run_name"):
         return save_dir / f"{training_cfg['run_name']}_checkpoint.pt"
-    ckpts = sorted(p for p in save_dir.glob("*_checkpoint.pt"))   # run_name = date AAAAMMJJ
+    # run_name = date, AAAAMMJJ ou AAAA_MM_JJ : on trie sans les "_" pour mêler les deux formats
+    ckpts = sorted(save_dir.glob("*_checkpoint.pt"), key=lambda p: p.name.replace("_", ""))
     if not ckpts:
         raise FileNotFoundError(f"aucun *_checkpoint.pt dans {save_dir} ; donner --checkpoint")
     return ckpts[-1]
@@ -311,8 +319,17 @@ def main():
     std = float(t["std_max"]) / zoom             # amplitude de fin d'entraînement (0.5 / 1.5 ≈ 0.33)
     resolution = m["mosaic_size"]
     embed_dim = m["emb_dim"]
-    save_dir = Path(args.save_dir) if args.save_dir else Path("data") / database_name(args.config, args.orig)
     checkpoint_path = None if args.orig else Path(args.checkpoint) if args.checkpoint else find_checkpoint(t)
+    if args.save_dir:
+        save_dir = Path(args.save_dir)
+    else:
+        name = database_name(args.config, args.orig)
+        if args.timestamp:
+            if checkpoint_path is None:
+                raise ValueError("--timestamp n'a pas de sens avec --orig (pas de checkpoint)")
+            stem = checkpoint_path.stem                       # 2026_11_25_checkpoint
+            name += "_" + (stem[:-len("_checkpoint")] if stem.endswith("_checkpoint") else stem)
+        save_dir = Path("data") / name
 
     print(f"config     : {args.config}")
     print(f"transform  : {transform}   zoom={zoom}   std={std:.3f}   résolution={resolution}")
