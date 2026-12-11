@@ -10,7 +10,8 @@ l'entraînement teacher-student, configs/teacher_student[_XXX].yaml.
 Lancement (depuis scripts/, comme l'entraînement : les chemins relatifs du yaml
 et la base data/... sont résolus depuis ce dossier) :
 
-  python generate_z_database.py --config ../configs/teacher_student.yaml           # fovéal fine-tuné
+  python generate_z_database.py --config ../configs/teacher_student.yaml training.run_name=2026_11_25
+                                                                                    # fovéal fine-tuné -> Imagenet_Z_2026_11_25
   python generate_z_database.py --config ../configs/teacher_student.yaml --orig    # fovéal, DINO d'origine
   python generate_z_database.py --config ../configs/teacher_student_flat.yaml      # uniforme fine-tuné
   python generate_z_database.py --config ../configs/teacher_student_flat.yaml --orig
@@ -30,15 +31,14 @@ Ce qui est lu dans le yaml (avec héritage de base.yaml) :
   - data.train_dir, data.val_dir : ImageNet.
   Toute clé peut être surchargée en fin de ligne : training.run_name=20261016
 
-Nom de la base (dans data/, sauf --save-dir) : déduit du nom du yaml, avec
-"_orig" pour --orig :
-  teacher_student.yaml       -> Imagenet_Z        (--orig : Imagenet_Z_orig)
-  teacher_student_flat.yaml  -> Imagenet_Z_flat   (--orig : Imagenet_Z_orig_flat)
-  teacher_student_XXX.yaml   -> Imagenet_Z_XXX    (--orig : Imagenet_Z_orig_XXX)
---timestamp ajoute le run_name du checkpoint (sa date), pour ne pas confondre
-deux modèles entraînés avec le même yaml :
-  teacher_student.yaml + 2026_11_25_checkpoint.pt -> Imagenet_Z_2026_11_25
-  python generate_z_database.py --config ../configs/teacher_student.yaml --timestamp training.run_name=2026_11_25
+Nom de la base (dans data/, sauf --save-dir) : déduit du nom du yaml, suivi
+du run_name du checkpoint (sa date), pour ne pas confondre deux modèles
+entraînés avec le même yaml ; "_orig" et pas de date pour --orig :
+  teacher_student.yaml      + 2026_11_25_checkpoint.pt -> Imagenet_Z_2026_11_25
+  teacher_student_flat.yaml + 20261022_checkpoint.pt   -> Imagenet_Z_flat_20261022
+  teacher_student_XXX.yaml  + <run>_checkpoint.pt      -> Imagenet_Z_XXX_<run>
+  --orig : Imagenet_Z_orig, Imagenet_Z_orig_flat, Imagenet_Z_orig_XXX
+  --no-timestamp : sans la date (Imagenet_Z, Imagenet_Z_flat, ...)
 
 Format : un fichier <base>/<split>/<synset>/<image>.pt par image, dict
 {"zs": (n, 768) float16, "xs": (n,), "ys": (n,)} (vecteurs [CLS] sans
@@ -81,9 +81,9 @@ def parse_args():
                    help="checkpoint explicite (défaut : training.run_name, sinon le plus récent "
                         "*_checkpoint.pt de training.save_dir)")
     p.add_argument("--save-dir", default=None, help="dossier de la base (défaut : déduit du nom du yaml)")
-    p.add_argument("--timestamp", action="store_true",
-                   help="ajouter au nom de la base le run_name du checkpoint "
-                        "(2026_11_25_checkpoint.pt -> Imagenet_Z_2026_11_25)")
+    p.add_argument("--no-timestamp", action="store_true",
+                   help="ne pas ajouter au nom de la base le run_name du checkpoint "
+                        "(par défaut : 2026_11_25_checkpoint.pt -> Imagenet_Z_2026_11_25)")
     p.add_argument("--splits", nargs="+", default=["val", "train"], choices=["val", "train"],
                    help="val d'abord (petit, sert aux tests), puis train")
     p.add_argument("--n-uplet", type=int, default=30, help="vues par image")
@@ -324,9 +324,7 @@ def main():
         save_dir = Path(args.save_dir)
     else:
         name = database_name(args.config, args.orig)
-        if args.timestamp:
-            if checkpoint_path is None:
-                raise ValueError("--timestamp n'a pas de sens avec --orig (pas de checkpoint)")
+        if checkpoint_path is not None and not args.no_timestamp:   # --orig : pas de checkpoint, pas de date
             stem = checkpoint_path.stem                       # 2026_11_25_checkpoint
             name += "_" + (stem[:-len("_checkpoint")] if stem.endswith("_checkpoint") else stem)
         save_dir = Path("data") / name
