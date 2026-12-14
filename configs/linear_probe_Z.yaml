@@ -7,10 +7,12 @@ defaults:
   - base
 
 teacher:
-  run: "20261105"                # run du teacher ablat (sans L3) -> fichiers 20261105_linear_head_<date>_*
+  run: "20261125"                # run du teacher standard (fovea, teacher_student.yaml) -> fichiers 20261125_linear_head_<date>_*
+                                 # ablat (sans L3) : teacher.run=20261105 data.z_dir=data/Imagenet_Z_ablat_full
+                                 #                   training.save_dir=../checkpoints/checkpoints_teacher_student_ablat
 
 data:
-  z_dir: data/Imagenet_Z_ablat   # doit contenir train/ et val/
+  z_dir: data/Imagenet_Z_20261125   # base de generate_z_database.py (teacher_student.yaml) ; doit contenir train/ et val/
   num_workers: 16
 
 training:
@@ -35,5 +37,5 @@ training:
   final_full_val: true         # test final sur toute la base (ligne batch = -1)
   checkpoint_every: 5          # epochs
   seed: 0
-  save_dir: ../checkpoints/checkpoints_teacher_student_ablat
+  save_dir: ../checkpoints/checkpoints_teacher_student   # à côté du teacher
   run_name: null               # null -> date AAAAMMJJ

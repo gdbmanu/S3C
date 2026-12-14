@@ -6,7 +6,9 @@ LayerNorm (gelée DINO par défaut) + projection linéaire, SGD Nesterov, warmup
 Une vue tirée au hasard parmi les n_vues de chaque image (équivalent de n_uplet=1, start_center=false).
 
 Exemple (depuis scripts/) :
-  python train_linear_head_Z.py --config ../configs/linear_probe_Z.yaml data.z_dir=data/Imagenet_Z_ablat
+  python train_linear_head_Z.py --config ../configs/linear_probe_Z.yaml     # teacher standard (fovea) 20261125
+  python train_linear_head_Z.py --config ../configs/linear_probe_Z.yaml teacher.run=20261105 \
+      data.z_dir=data/Imagenet_Z_ablat_full training.save_dir=../checkpoints/checkpoints_teacher_student_ablat   # ablat
   python train_linear_head_Z.py --config ../configs/linear_probe_Z.yaml training.epochs=1 training.val_batches=2
 """
 import argparse
