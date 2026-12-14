@@ -79,6 +79,7 @@ def main():
         data_kwargs       = data_kwargs,
         start_center      = t["start_center"],
         layernorm         = m["layernorm"],
+        ablation          = m["ablation"],
         train_dir         = d["train_dir"],
         val_dir           = d["val_dir"],
         batch_size        = t["batch_size"],

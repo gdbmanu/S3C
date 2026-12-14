@@ -6,6 +6,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from tqdm import tqdm
+from itertools import islice
 
 import pandas as pd
 
@@ -106,7 +107,7 @@ def _optim_path(ckpt_path):
 def train_teacher_student_Xattn(
         dino_model, mlp, std_min, std_max,
         data_kwargs=None,
-        start_center=True, layernorm=False,
+        start_center=True, layernorm=False, ablation=False,
         train_dir="", val_dir="",
         batch_size=32, device="cuda", epochs=10,
         lr=1e-4, weight_decay=1e-4, warmup_epochs=5,
@@ -251,7 +252,10 @@ def train_teacher_student_Xattn(
             loss_reg   = criterion(z1.float(), z1_target.detach().clone())
             running_loss_3 += loss_reg.item()
 
-            loss = loss_align + loss_shift + loss_reg
+            if ablation:
+                loss = loss_align + loss_reg
+            else:
+                loss = loss_align + loss_shift + loss_reg
 
             optimizer.zero_grad(set_to_none=True)
             #loss.backward()
@@ -413,6 +417,7 @@ def train_linear_head(
     )
     criterion = nn.CrossEntropyLoss()
  
+
     data_kwargs = {**data_kwargs, "random_levels": False}
     loader_kw = dict(std=std, n_views=n_uplet, start_center=start_center,
                      batch_size=batch_size, **(data_kwargs or {}))
@@ -465,3 +470,143 @@ def train_linear_head(
                  "classifier": linear_head.state_dict(), "history": history}, ckpt_path)
     pd.DataFrame(history).to_csv(log_path, index=False)
     return linear_head, history
+
+
+
+def train_shift_predictor(
+    dino_model,
+    shift_predictor,
+    std,
+    n_uplet=1,
+    start_center=False,
+    train_dir="",
+    val_dir="",
+    data_kwargs=None,
+    batch_size=256,
+    device="cuda",
+    epochs=20,
+    lr=0.01,
+    weight_decay=1e-4,
+    warmup_epochs=5,
+    warmup_start_factor=0.1,
+    amp="float16",            # backbone gelé : "float16" | "bfloat16" | "none" (la tête reste en fp32)
+    log_interval=100,
+    val_batches=20,
+    final_full_val=True,
+    save_dir="../checkpoints/checkpoints_teacher_student",
+    resume_checkpoint=None,
+    run_name=None,
+):
+    os.makedirs(save_dir, exist_ok=True)
+    run_name = run_name or datetime.now().strftime("%Y%m%d")
+    ckpt_path = os.path.join(save_dir, f"{run_name}_checkpoint.pt")
+    log_path = os.path.join(save_dir, f"{run_name}_training_log.csv")
+ 
+    amp_dtype = {"float16": torch.float16, "bfloat16": torch.bfloat16, "none": None}[amp]
+    use_amp = amp_dtype is not None
+ 
+    # backbone gelé, tête entraînable
+    dino_model = dino_model.to(device).eval()
+    for p in dino_model.parameters():
+        p.requires_grad = False
+    shift_predictor = shift_predictor.to(device).train()
+ 
+    # SGD sur la tête seule ; warmup linéaire puis cosinus, avancé à chaque epoch
+    optimizer = torch.optim.AdamW(
+        shift_predictor.parameters(),
+        lr=lr,
+        weight_decay=weight_decay, #0.04,  
+    )
+
+    scheduler = SequentialLR(
+        optimizer,
+        schedulers=[LinearLR(optimizer, start_factor=warmup_start_factor, total_iters=warmup_epochs),
+                    CosineAnnealingLR(optimizer, T_max=epochs - warmup_epochs)],
+        milestones=[warmup_epochs],
+    )
+    mse = nn.MSELoss()
+ 
+
+    data_kwargs = {**(data_kwargs or {}), "random_levels": False}
+    loader_kw = dict(std=std, start_center=start_center,
+                    batch_size=batch_size, **data_kwargs)
+
+    train_loader = make_pair_dataloader(train_dir, **loader_kw)
+    val_loader = make_pair_dataloader(val_dir, **loader_kw)
+ 
+    start_epoch = 0
+    history = {"epoch": [], "batch": [], "train_loss": [], "val_loss": []}
+    if resume_checkpoint:
+        ckpt = torch.load(resume_checkpoint, map_location=device)
+        shift_predictor.load_state_dict(ckpt["shift_predictor"])   # <- nom de ta clé (voir print(ckpt.keys()))
+
+        # historique : on garde les epochs terminées, l'epoch interrompue sera refaite
+        df = pd.read_csv(log_path)
+        start_epoch = int(df["epoch"].max()) - 1          # 67 -> on repart de l'epoch d'indice 66
+        history = df[df["epoch"] <= start_epoch].to_dict("list")
+
+        # scheduler : on le fait avancer du nombre d'epochs terminées
+        for _ in range(start_epoch):
+            scheduler.step()
+
+    def _shift_evaluate(batches):
+        shift_predictor.eval()
+        total, n = 0., 0
+        with torch.inference_mode():
+            for img1, img2, y in batches:
+                img1, img2, y = (t.to(device, non_blocking=True) for t in (img1, img2, y))
+                with torch.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                    z1 = dino_model(img1)[:, 0]
+                    z2 = dino_model(img2)[:, 0]
+                total += mse(shift_predictor(z1.float(), z2.float()), y).item()
+                n += 1
+        shift_predictor.train()
+        return total / max(n, 1)
+    
+    for epoch in range(start_epoch, epochs):
+        running_loss = torch.zeros((), device=device)
+        pbar = tqdm(train_loader, desc=f"Epoch {epoch+1}/{epochs}")
+ 
+        for batch_idx, (img1, img2, y_target) in enumerate(pbar):
+            img1, img2 = img1.to(device, non_blocking=True), img2.to(device, non_blocking=True)
+            y_target = y_target.to(device)
+            with torch.no_grad(), torch.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                z1 = dino_model(img1)[:, 0]
+                z2 = dino_model(img2)[:, 0]
+            shift_pred = shift_predictor(z1.float(), z2.float())
+            loss = mse(shift_pred, y_target)
+ 
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            optimizer.step()
+            running_loss += loss.detach()          # pas de .item() à chaque itération
+ 
+            if (batch_idx + 1) % log_interval == 0:
+                shift_predictor.eval()
+                train_loss = running_loss.item() / log_interval
+                running_loss.zero_()
+                val_loss = _shift_evaluate(islice(val_loader, val_batches))
+                
+                pbar.set_postfix({"loss": f"{train_loss:.4f}", "val_loss": f"{val_loss:.4f}"})
+                for k, v in zip(history, (epoch + 1, batch_idx + 1, train_loss, val_loss)):
+                    history[k].append(v)
+                _atomic_save({"epoch": epoch, "batch": batch_idx + 1,
+                             "shift_predictor": shift_predictor.state_dict(), "history": history}, ckpt_path)
+                pd.DataFrame(history).to_csv(log_path, index=False)
+                shift_predictor.train()
+        scheduler.step()
+ 
+    # validation complète finale (ajoutée à l'historique comme dernière ligne, batch = -1)
+    if final_full_val:
+        shift_predictor.eval()
+        pbar = tqdm(val_loader, desc=f"Epoch {epoch+1}/{epochs}")
+
+        val_loss = _shift_evaluate(tqdm(val_loader, desc="Validation complète"))
+        print(f"Validation complète : loss={val_loss:.4f} ")
+        for k, v in zip(history, (epochs, -1, float("nan"), val_loss)):
+            history[k].append(v)
+ 
+    _atomic_save({"epoch": epochs - 1, "batch": len(train_loader),
+                 "shift_predictor": shift_predictor.state_dict(), "history": history}, ckpt_path)
+    pd.DataFrame(history).to_csv(log_path, index=False)
+    return shift_predictor, history

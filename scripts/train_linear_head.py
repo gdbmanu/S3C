@@ -41,7 +41,7 @@ def main():
     teacher_run = ckpt_path.name[: -len(suffix)] if ckpt_path.name.endswith(suffix) else ckpt_path.stem
     head_date = str(t["run_name"]) if t["run_name"] else datetime.now().strftime("%Y%m%d")
 
-    run_name = f"{teacher_run}_linear_head_{head_date}" if not t["orig"] else f"orig_linear_head_{head_date}"
+    run_name = f"{teacher_run}_linear_head_{head_date}" if not cfg["teacher"]["orig"] else f"orig_linear_head_{head_date}"
 
     save_dir = Path(t["save_dir"]).expanduser() if t["save_dir"] else ckpt_path.parent
     save_dir.mkdir(parents=True, exist_ok=True)
@@ -73,7 +73,7 @@ def main():
 
     # ── teacher : poids du réseau entraîné ───────────────────────────────
     teacher = FoveatedMultiViT(base_model, norm=False)   # sans norme finale : elle est placée dans la tête
-    if not t["orig"]:
+    if not cfg["teacher"]["orig"]:
         ckpt = torch.load(ckpt_path, map_location="cpu")
         missing, unexpected = teacher.model.load_state_dict(ckpt["teacher"], strict=False)
         if unexpected or any(not k.startswith("norm.") for k in missing):

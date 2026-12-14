@@ -4,6 +4,7 @@ defaults:
 model:
   transform: flat      # "fovea" ou "flat"
   layernorm: false
+  ablation: false
 
 training:
   batch_size: 64

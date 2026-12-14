@@ -1,81 +1,90 @@
-# %%
-import os
-import pandas as pd
-import numpy as np
-import matplotlib.pyplot as plt
-
-import random
-import copy
-
-import subprocess
-
-from urllib.request import urlopen
-
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
-
-from torch.utils.data import DataLoader
-
-from torch.optim.lr_scheduler import LinearLR, CosineAnnealingLR, SequentialLR
-
-from torchvision import datasets
-from torchvision.datasets import ImageNet
-from torchvision.datasets import ImageFolder
-
-import clip
-
-from torchvision.models import ResNet50_Weights
-
-
-from s3c.models.heads import  ShiftPredictor2 #FovealSetTransformer
-from s3c.data.datasets import ImageNetZDataset
-
-import timm
-
-from PIL import Image
-
-from tqdm import tqdm
-
+import argparse
 from datetime import datetime
+from pathlib import Path
 
+import yaml
 
-# --- Configuration générale ---
-# data_dir = val_dir = "/home/INT/dauce.e/data/Imagenet_full/val"   # Imagenet Validation set
-batch_size = 256 #
-num_workers = 12
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+from s3c.utils.config import load_config
+from s3c.models.heads import  ShiftPredictor2 
 
-embed_dim = 768
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", required=True)
+    parser.add_argument("overrides", nargs="*", help="ex: training.epochs=50")
+    args = parser.parse_args()
 
-epoch_teacher = 20
+    cfg = load_config(args.config, args.overrides)
+    print(yaml.dump(cfg, sort_keys=False))
 
-n_saccades_max = 30 
+    ckpt_path = Path(cfg["teacher"]["checkpoint"] or "").expanduser()
+    #if not ckpt_path.is_file():
+    #    raise FileNotFoundError(f"teacher.checkpoint introuvable : {ckpt_path}")
 
-zoom = 1.5
-std = 0.5 / zoom 
+    # imports locaux après lecture de la config
+    import timm
+    import torch
+    import torch.nn as nn
+    from s3c.models.foveated_vit import FoveatedMultiViT, build_foveated_pos_embed, build_flat_pos_embed
+    from s3c.utils.training import train_shift_predictor
 
-n_sab = 4 #
+    m, d, t = cfg["model"], cfg["data"], cfg["training"]
+    transform = m["transform"]
+    if transform not in ("fovea", "flat"):
+        raise ValueError(f"model.transform doit valoir 'fovea' ou 'flat', reçu : {transform!r}")
+    if t["fixed_level"] is not None and not 0 <= t["fixed_level"] < len(m["scales"]):
+        raise ValueError(f"training.fixed_level doit être dans [0, {len(m['scales']) - 1}] ou null")
+    device = t["device"]
 
-n_heads = 12
+    # ── nom du run et dossier de sortie : le dossier du teacher ──────────
+    suffix = "_checkpoint.pt"
+    teacher_run = ckpt_path.name[: -len(suffix)] if ckpt_path.name.endswith(suffix) else ckpt_path.stem
+    head_date = str(t["run_name"]) if t["run_name"] else datetime.now().strftime("%Y%m%d")
 
-grid = False
-orig = False
-flat = True
+    run_name = f"{teacher_run}_shift_predictor_{head_date}" if not cfg["teacher"]["orig"] else f"orig_shift_predictor_{head_date}"
+    if t["resume_checkpoint"]:
+        run_name = Path(t["resume_checkpoint"]).name.removesuffix("_checkpoint.pt")
 
-train_epochs = 100
+    save_dir = Path(t["save_dir"]).expanduser() if t["save_dir"] else ckpt_path.parent
+    save_dir.mkdir(parents=True, exist_ok=True)
+    if not t["resume_checkpoint"] and (save_dir / f"{run_name}_checkpoint.pt").exists():
+        raise FileExistsError(f"{run_name} existe déjà : changez training.run_name pour ne pas l'écraser.")
 
-alpha = 3e-6
+    # ── sauvegarde de la config effectivement utilisée ───────────────────
+    with open(save_dir / f"{run_name}_config.yaml", "w") as f:
+        yaml.dump(cfg, f, sort_keys=False)
 
-stop_gradient = False
+    # ── backbone : identique à train_teacher_student.py ──────────────────
+    base_model = timm.create_model(m["name"], pretrained=m["pretrained"])
+    base_model.patch_embed.strict_img_size = False
+    if transform == "fovea":
+        build_foveated_pos_embed(
+            base_model,
+            base_img_size         = m["img_size"],
+            patch_size            = m["patch_size"],
+            mosaic_sub_patch_grid = m["mosaic_sub_patch_grid"],
+            scales                = m["scales"],
+        )
+    else:  # "flat"
+        build_flat_pos_embed(
+            base_model,
+            base_img_size   = m["img_size"],
+            patch_size      = m["patch_size"],
+            dest_image_size = m["mosaic_size"],
+        )
 
-suffix = ""
-suffix = suffix + f"_a{alpha}"
+    # ── teacher : poids du réseau entraîné ───────────────────────────────
+    teacher = FoveatedMultiViT(base_model, norm=False)   # sans norme finale : elle est placée dans la tête
+    if not cfg["teacher"]["orig"]:
+        ckpt = torch.load(ckpt_path, map_location="cpu")
+        missing, unexpected = teacher.model.load_state_dict(ckpt["teacher"], strict=False)
+        if unexpected or any(not k.startswith("norm.") for k in missing):
+            raise RuntimeError(f"Poids du teacher incompatibles : manquants={missing}, inattendus={unexpected}")
+        print(f"Teacher chargé : {ckpt_path.name} (epoch {ckpt['epoch'] + 1})")
+
     
-if grid : suffix = suffix + "_GRID"
-if orig: suffix = suffix + "_ORIG"
-if flat: suffix = suffix + "_FLAT"
+    shift_predictor = ShiftPredictor2(emb_dim=m["emb_dim"])
 
+<<<<<<< HEAD
 
 save_dir = f"../checkpoints/{datetime.now().strftime('%y%m%d')}_SHIFT_{suffix}"
 
@@ -295,5 +304,43 @@ for epoch in range(train_epochs):
 
     if schedule:
         scheduler.step()
+=======
+    data_kwargs = dict(
+        transform   = transform,
+        resolution  = m["mosaic_size"],
+        num_workers = d["num_workers"],
+        limit       = d["limit"],
+        fixed_level = t["fixed_level"],
+        zoom        = t["zoom"],
+    )
+
+    # ── entraînement ─────────────────────────────────────────────────────
+    trained = train_shift_predictor(
+        dino_model          = teacher,
+        shift_predictor     = shift_predictor,
+        std                 = float(d["std"]),
+        n_uplet             = d["n_uplet"],
+        start_center        = t["start_center"],
+        train_dir           = str(Path(d["train_dir"]).expanduser()),
+        val_dir             = str(Path(d["val_dir"]).expanduser()),
+        data_kwargs         = data_kwargs,
+        batch_size          = t["batch_size"],
+        device              = device,
+        epochs              = t["epochs"],
+        lr                  = float(t["lr"]),
+        weight_decay        = float(t["weight_decay"]),
+        warmup_epochs       = t["warmup_epochs"],
+        warmup_start_factor = float(t["warmup_start_factor"]),
+        amp                 = t["amp"],
+        log_interval        = t["log_interval"],
+        val_batches         = t["val_batches"],
+        final_full_val      = t["final_full_val"],
+        save_dir            = str(save_dir),
+        resume_checkpoint = t["resume_checkpoint"],   # None => entraînement depuis zéro
+        run_name          = run_name,
+    )
+>>>>>>> 7d495de (resolved)
 
 
+if __name__ == "__main__":
+    main()
