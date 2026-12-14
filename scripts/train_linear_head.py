@@ -7,6 +7,31 @@ import yaml
 from s3c.utils.config import load_config
 
 
+def check_teacher_config(cfg, ckpt_path):
+    """Compare le modèle de la config de la tête à celui du teacher, enregistré à
+    l'entraînement dans <run>_config.yaml à côté du checkpoint. Les positional
+    embeddings fovea et flat ont la même taille (257 tokens en 128 px) : un
+    mauvais transform se chargerait sans erreur, d'où ce contrôle."""
+    suffix = "_checkpoint.pt"
+    if not ckpt_path.name.endswith(suffix):
+        print(f"⚠️ pas de config de teacher à contrôler pour {ckpt_path.name}")
+        return
+    teacher_cfg_path = ckpt_path.with_name(ckpt_path.name[: -len(suffix)] + "_config.yaml")
+    if not teacher_cfg_path.is_file():
+        print(f"⚠️ {teacher_cfg_path.name} absent : transform du teacher non vérifié")
+        return
+    with open(teacher_cfg_path) as f:
+        tm = yaml.safe_load(f)["model"]
+    m = cfg["model"]
+    diff = {k: (m.get(k), tm.get(k)) for k in
+            ("name", "transform", "img_size", "patch_size", "mosaic_size", "mosaic_sub_patch_grid", "scales")
+            if m.get(k) != tm.get(k)}
+    if diff:
+        raise ValueError(f"config de la tête incompatible avec le teacher ({teacher_cfg_path.name}) : "
+                         + ", ".join(f"model.{k} = {a!r} ici, {b!r} pour le teacher" for k, (a, b) in diff.items()))
+    print(f"Config du teacher vérifiée : {teacher_cfg_path.name} (transform={tm['transform']})")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", required=True)
@@ -16,9 +41,17 @@ def main():
     cfg = load_config(args.config, args.overrides)
     print(yaml.dump(cfg, sort_keys=False))
 
-    ckpt_path = Path(cfg["teacher"]["checkpoint"] or "").expanduser()
-    #if not ckpt_path.is_file():
-    #    raise FileNotFoundError(f"teacher.checkpoint introuvable : {ckpt_path}")
+    # orig : poids DINO d'origine. Lu dans teacher.orig (comme dans linear_probe_flat.yaml),
+    # ou dans training.orig (anciennes configs) ; False par défaut.
+    orig = bool(cfg.get("teacher", {}).get("orig", cfg["training"].get("orig", False)))
+    ckpt = cfg.get("teacher", {}).get("checkpoint")
+    ckpt_path = Path(ckpt).expanduser() if ckpt else None
+    if not orig:
+        if ckpt_path is None or not ckpt_path.is_file():
+            raise FileNotFoundError(f"teacher.checkpoint introuvable : {ckpt_path}")
+        check_teacher_config(cfg, ckpt_path)
+    elif not cfg["training"]["save_dir"]:
+        raise ValueError("avec teacher.orig, donner training.save_dir (pas de dossier de teacher)")
 
     # imports locaux après lecture de la config
     import timm
@@ -37,11 +70,13 @@ def main():
 
     # ── nom du run et dossier de sortie : le dossier du teacher ──────────
     # fichiers : <run du teacher>_linear_head_<date>_{checkpoint.pt, training_log.csv, config.yaml}
-    suffix = "_checkpoint.pt"
-    teacher_run = ckpt_path.name[: -len(suffix)] if ckpt_path.name.endswith(suffix) else ckpt_path.stem
     head_date = str(t["run_name"]) if t["run_name"] else datetime.now().strftime("%Y%m%d")
-
-    run_name = f"{teacher_run}_linear_head_{head_date}" if not cfg["teacher"]["orig"] else f"orig_linear_head_{head_date}"
+    if orig:
+        run_name = f"orig_linear_head_{head_date}"
+    else:
+        suffix = "_checkpoint.pt"
+        teacher_run = ckpt_path.name[: -len(suffix)] if ckpt_path.name.endswith(suffix) else ckpt_path.stem
+        run_name = f"{teacher_run}_linear_head_{head_date}"
 
     save_dir = Path(t["save_dir"]).expanduser() if t["save_dir"] else ckpt_path.parent
     save_dir.mkdir(parents=True, exist_ok=True)
@@ -73,7 +108,7 @@ def main():
 
     # ── teacher : poids du réseau entraîné ───────────────────────────────
     teacher = FoveatedMultiViT(base_model, norm=False)   # sans norme finale : elle est placée dans la tête
-    if not cfg["teacher"]["orig"]:
+    if not orig:
         ckpt = torch.load(ckpt_path, map_location="cpu")
         missing, unexpected = teacher.model.load_state_dict(ckpt["teacher"], strict=False)
         if unexpected or any(not k.startswith("norm.") for k in missing):
