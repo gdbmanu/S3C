@@ -346,7 +346,7 @@ if pos_supervised:
             z_linear_head_dir = "../checkpoints/checkpoints_teacher_student"
             #checkpoint_path = os.path.join(z_linear_head_dir, f"checkpoint_epoch20.pt")  
             #checkpoint_path = os.path.join(z_linear_head_dir, f"20261016_linear_head_20261021_checkpoint.pt")  
-            checkpoint_path = os.path.join(z_linear_head_dir, f"20261125_linear_head_20261021_checkpoint.pt")  
+            checkpoint_path = os.path.join(z_linear_head_dir, f"20261125_linear_head_20261214_checkpoint.pt")  
     
     checkpoint = torch.load(checkpoint_path, map_location="cpu")
     # Vérifie les clés disponibles
