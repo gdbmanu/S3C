@@ -163,7 +163,8 @@ if local == False:
         mount_point = os.path.expanduser("~/imagenet")
         try:
             os.makedirs(mount_point, exist_ok=True)
-            subprocess.run(["sshfs", "dauce.e@brain-lid-004:Recherche/scripts/S3C/scripts/data/Imagenet_Z", mount_point, "-o", "reconnect"], check=True)
+            #subprocess.run(["sshfs", "dauce.e@brain-lid-004:Recherche/scripts/S3C/scripts/data/Imagenet_Z", mount_point, "-o", "reconnect"], check=True)
+            subprocess.run(["sshfs", "dauce.e@brain-lid-004:Recherche/scripts/S3C/scripts/data/Imagenet_Z_20261125", mount_point, "-o", "reconnect"], check=True)
         except:
             pass
     train_dir = os.path.join(mount_point, "train")
@@ -184,8 +185,10 @@ else:
             train_dir = "data/Imagenet_Z_flat/train"   # Imagenet Validation set
             val_dir = "data/Imagenet_Z_flat/val"   # Imagenet Validation set
         else:
-            train_dir = "data/Imagenet_Z/train"   # Imagenet Validation set
-            val_dir = "data/Imagenet_Z/val"   # Imagenet Validation set
+            train_dir = "data/Imagenet_Z_20261125/train"   # Imagenet Validation set
+            val_dir = "data/Imagenet_Z_20261125/val"   # Imagenet Validation set
+            #train_dir = "data/Imagenet_Z/train"   # Imagenet Validation set
+            #val_dir = "data/Imagenet_Z/val"   # Imagenet Validation set
 
 train_dataset = ImageNetZDataset(train_dir) 
 val_dataset   = ImageNetZDataset(val_dir) 
@@ -342,7 +345,8 @@ if pos_supervised:
             #z_linear_head_dir = "../checkpoints/checkpoints_260414_EMA_Xattn_1_view"
             z_linear_head_dir = "../checkpoints/checkpoints_teacher_student"
             #checkpoint_path = os.path.join(z_linear_head_dir, f"checkpoint_epoch20.pt")  
-            checkpoint_path = os.path.join(z_linear_head_dir, f"20261016_linear_head_20261021_checkpoint.pt")  
+            #checkpoint_path = os.path.join(z_linear_head_dir, f"20261016_linear_head_20261021_checkpoint.pt")  
+            checkpoint_path = os.path.join(z_linear_head_dir, f"20261125_linear_head_20261021_checkpoint.pt")  
     
     checkpoint = torch.load(checkpoint_path, map_location="cpu")
     # Vérifie les clés disponibles
