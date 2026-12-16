@@ -207,6 +207,57 @@ class FoveatedPairDataset(Dataset):
     def __len__(self):
         return len(self.base_dataset)
 
+class FoveatedSingleDataset(Dataset):
+    """Une seule vue par image, fixée en (sx, sy) (défaut : centre), sans tirage aléatoire.
+
+    Même chaîne que la vue 1 de FoveatedPairDataset (ShiftZoomUplet -> fovéation -> normalisation),
+    pour tester le student avec un déplacement imposé.
+    level : niveau de fovéation (None -> information complète, comme la validation).
+    Retourne (img, label).
+    """
+    def __init__(self, root, zoom, transform="fovea", output_size=128,
+                 level=None, center=(0.0, 0.0), limit=None):
+        self.base_dataset = datasets.ImageFolder(root, transform=None)
+        self.shiftzoom_transform = ShiftZoomUplet(zoom=zoom, std=0.0, n_uplet=1)
+        self.center = (float(center[0]), float(center[1]))
+
+        if transform == "fovea":
+            self.fovea_transform = FoveatedPyramidTransform(output_size=output_size)
+        elif transform == "flat":
+            self.fovea_transform = FlatTransform(output_size)
+        else:
+            raise ValueError(f"transform doit valoir 'fovea' ou 'flat', reçu : {transform!r}")
+        self.level = level
+
+        self.post_process = transforms.Compose([
+            transforms.ToTensor(),
+            transforms.Normalize(mean=[0.485, 0.456, 0.406],
+                                 std =[0.229, 0.224, 0.225]),
+        ])
+        if limit:
+            self.base_dataset.samples = self.base_dataset.samples[:limit]
+
+    @torch.no_grad()
+    def __getitem__(self, idx):
+        max_retries = 10
+        for attempt in range(max_retries):
+            try:
+                img, label = self.base_dataset[idx]
+                view, _, _, _ = self.shiftzoom_transform(img, views_list=[self.center])[0]
+                if self.level is None:
+                    view = self.fovea_transform(view)
+                else:
+                    view = self.fovea_transform(view, level=self.level)
+                return self.post_process(view), label
+            except (OSError, IOError) as e:
+                print(f"[Dataset] Erreur accès idx={idx}, tentative {attempt+1}/{max_retries} : {e}")
+                idx = random.randint(0, len(self) - 1)
+        raise RuntimeError(f"Impossible de charger un exemple après {max_retries} tentatives.")
+
+    def __len__(self):
+        return len(self.base_dataset)
+
+
 class FoveatedCocoUpletDataset(torch.utils.data.Dataset):
     def __init__(self, img_root, ann_file, zoom, std, n_uplet=30,
              max_labeled=5, output_size=128, min_box=4,

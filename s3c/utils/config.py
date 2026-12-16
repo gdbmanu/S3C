@@ -17,15 +17,22 @@ def _load_yaml(path: Path) -> dict:
         return yaml.safe_load(f) or {}
 
 
-def load_config(path, overrides=()):
-    path = Path(path)
+def _resolve(path: Path, _chain=()) -> dict:
+    """Charge un yaml et résout récursivement ses "defaults" (fichiers situés à côté).
+    Ex. forward_frozen -> teacher_student -> base. Le fichier enfant a priorité."""
+    path = path.resolve()
+    if path in _chain:
+        raise ValueError(f"Héritage circulaire : {' -> '.join(p.name for p in (*_chain, path))}")
     cfg = _load_yaml(path)
-
-    # 1) héritage : "defaults: [base]" -> charge base.yaml situé à côté
     merged = {}
     for name in cfg.pop("defaults", []):
-        merged = _deep_update(merged, _load_yaml(path.parent / f"{name}.yaml"))
-    cfg = _deep_update(merged, cfg)   # le fichier enfant a priorité
+        merged = _deep_update(merged, _resolve(path.parent / f"{name}.yaml", (*_chain, path)))
+    return _deep_update(merged, cfg)
+
+
+def load_config(path, overrides=()):
+    # 1) héritage : "defaults: [base]" -> charge base.yaml situé à côté (récursivement)
+    cfg = _resolve(Path(path))
 
     # 2) overrides CLI : training.epochs=50
     for override in overrides:

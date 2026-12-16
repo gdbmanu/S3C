@@ -1,0 +1,10 @@
+# Entraînement « forward pur » (scripts/train_forward_frozen.py) :
+# backbone DINO gelé, teacher = DINO d'origine, seule la branche y du student apprend (loss L2 seule).
+# Hérite de teacher_student.yaml (lui-même hérité de base.yaml) : mêmes paramètres, pour comparer.
+# Ignorés ici : ema_momentum, backbone_lr_scale, ablation, img1_orig (pas de L1 ni de L3).
+# lr effectif de la branche y = lr * head_lr_scale (comme dans le script complet).
+defaults:
+  - teacher_student
+
+training:
+  save_dir: ../checkpoints/checkpoints_forward_frozen
