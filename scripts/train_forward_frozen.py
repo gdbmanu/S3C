@@ -117,7 +117,10 @@ def main():
     lr = float(t["lr"]) * float(t["head_lr_scale"])          # même lr que la branche y du script complet
     optimizer = torch.optim.AdamW(trainable, lr=lr, weight_decay=float(t["weight_decay"]))
     scheduler = LinearLR(optimizer, start_factor=0.1, total_iters=t["warmup_epochs"])
-    scaler = torch.amp.GradScaler("cuda", enabled=(device == "cuda"))
+    try:
+        scaler = torch.amp.GradScaler("cuda", enabled=(device == "cuda"))   # PyTorch >= 2.3
+    except AttributeError:
+        scaler = torch.cuda.amp.GradScaler(enabled=(device == "cuda"))      # PyTorch plus ancien
     use_amp = device == "cuda"
     criterion = nn.MSELoss()
 
