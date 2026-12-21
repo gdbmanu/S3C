@@ -132,7 +132,7 @@ class FoveatedGridDataset(FoveatedUpletDataset):
 class FoveatedPairDataset(Dataset):
     def __init__(self, root, zoom, std, transform="fovea", output_size=128,
                  n_levels=4,
-                 start_center=True, limit=None, random_levels=True, fixed_level=None, img1_orig=False):
+                 start_center=True, limit=None, random_levels=True, fixed_level=None):
         self.base_dataset = datasets.ImageFolder(root, transform=None)
         self.shiftzoom_transform = ShiftZoomUplet(zoom=zoom, std=std, n_uplet=2,
                                                   start_center=start_center)
@@ -158,7 +158,6 @@ class FoveatedPairDataset(Dataset):
         ])
         if limit:
             self.base_dataset.samples = self.base_dataset.samples[:limit]
-        self.img1_orig = img1_orig
 
     @torch.no_grad()
     def __getitem__(self, idx):          
@@ -190,13 +189,7 @@ class FoveatedPairDataset(Dataset):
                 img2 = self.fovea_transform(img2)
                 img2 = self.post_process(img2)
 
-                if self.img1_orig:
-                    img1_orig, _, _, _ = views[0]
-                    img1_orig = self.fovea_transform(img1_orig)
-                    img1_orig = self.post_process(img1_orig)
-                    return (img1, img1_orig), img2, shift
-                else:
-                    return img1, img2, shift
+                return img1, img2, shift
 
             except (OSError, IOError) as e:
                 print(f"[Dataset] Erreur accès idx={idx}, tentative {attempt+1}/{max_retries} : {e}")
@@ -456,14 +449,13 @@ def make_dataloader(root, std, n_views, zoom=1.5, start_center=False, batch_size
 def make_pair_dataloader(root, std, zoom=1.5, start_center=True, batch_size=32,
                          num_workers=4, limit=None, transform="fovea",
                          resolution=128, n_levels=4,
-                         random_levels=True, fixed_level=None, img1_orig=False):
+                         random_levels=True, fixed_level=None):
     dataset = FoveatedPairDataset(
         root=root, zoom=zoom, std=std,
         transform=transform, output_size=resolution,
         n_levels=n_levels,
         random_levels=random_levels, fixed_level=fixed_level,
         start_center=start_center, limit=limit,
-        img1_orig=img1_orig
     )
     return DataLoader(dataset, batch_size=batch_size, shuffle=True,
                       num_workers=num_workers)

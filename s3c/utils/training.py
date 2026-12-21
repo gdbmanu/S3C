@@ -10,7 +10,8 @@ from itertools import islice
 
 import pandas as pd
 
-from s3c.models.student_teacher import StudentWithYPredictor, update_ema_student_teacher
+from s3c.models.student_teacher import (StudentWithYPredictor, update_ema_student_teacher,
+                                       active_token_index, vit_forward_tokens)
 from s3c.data.datasets import make_pair_dataloader, make_dataloader
 
 from torch.optim.lr_scheduler import LinearLR, CosineAnnealingLR, SequentialLR
@@ -108,6 +109,8 @@ def train_teacher_student_Xattn(
         dino_model, mlp, std_min, std_max,
         data_kwargs=None,
         start_center=True, layernorm=False, ablation=False,
+        patch_only=False,         # le token y ne lit que les patch tokens (pas le CLS)
+        drop_inactive=False,      # niveaux inactifs retirés (tokens) au lieu d'être mis à zéro (pixels)
         train_dir="", val_dir="",
         batch_size=32, device="cuda", epochs=10,
         lr=1e-4, weight_decay=1e-4, warmup_epochs=5,
@@ -125,14 +128,33 @@ def train_teacher_student_Xattn(
     log_path   = os.path.join(save_dir, f"{run_name}_training_log.csv")
 
     data_kwargs = data_kwargs or {}
-    val_data_kwargs = {**data_kwargs, "random_levels": False, "img1_orig":False}
-    use_img1_orig = data_kwargs["img1_orig"]
+    val_data_kwargs = {**data_kwargs, "random_levels": False}
+
+    # drop_inactive : le dataset renvoie la mosaïque complète, le niveau est tiré ici, un par batch,
+    # et seuls les tokens des niveaux actifs sont traités (student et teacher sur la vue 1).
+    n_levels = data_kwargs.get("n_levels", 4)
+    random_levels = data_kwargs.get("random_levels", False)
+    fixed_level = data_kwargs.get("fixed_level")
+    if drop_inactive:
+        if data_kwargs.get("transform", "fovea") != "fovea":
+            raise ValueError("drop_inactive n'est disponible qu'avec transform='fovea'")
+        data_kwargs = {**data_kwargs, "random_levels": False, "fixed_level": None}
+
+    def batch_keep(img):
+        """Tokens gardés pour ce batch (None = tous) : niveau aléatoire, fixe, ou complet."""
+        if not drop_inactive:
+            return None
+        level = int(torch.randint(n_levels, (1,))) if random_levels else fixed_level
+        if level is None or level >= n_levels - 1:
+            return None
+        n_side = img.shape[-1] // dino_student_y.patch_embed.patch_size[0]
+        return active_token_index(level, n_side, n_levels, device=img.device)
 
     if torch.cuda.is_available():
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
 
-    dino_student_y = StudentWithYPredictor(deepcopy(dino_model)).to(device)
+    dino_student_y = StudentWithYPredictor(deepcopy(dino_model), patch_only=patch_only).to(device)
     dino_teacher = deepcopy(dino_model).to(device)
     if not layernorm:
         dino_teacher.norm = nn.Identity()
@@ -161,6 +183,9 @@ def train_teacher_student_Xattn(
     resume_epoch, resume_batch = 0, 0
     if resume_checkpoint is not None:
         ckpt = torch.load(resume_checkpoint, map_location=device)
+        if ckpt.get("patch_only", False) != patch_only:
+            raise ValueError(f"Reprise incohérente : checkpoint patch_only={ckpt.get('patch_only', False)}, "
+                             f"config patch_only={patch_only}")
         dino_student_y.load_state_dict(ckpt["student"])
         dino_teacher.load_state_dict(ckpt["teacher"])
         mlp.load_state_dict(ckpt["mlp"])
@@ -220,25 +245,17 @@ def train_teacher_student_Xattn(
                     torch.cuda.empty_cache()
                 continue
 
-            if use_img1_orig:
-                img1_orig = img1[1]
-                img1 = img1[0]
-
             img1, img2, y_target = img1.to(device), img2.to(device), y_target.to(device)
-            if use_img1_orig:
-                img1_orig = img1_orig.to(device)
+            keep = batch_keep(img1)
 
             with torch.inference_mode(), torch.autocast("cuda", dtype=torch.float16):
-                if use_img1_orig:
-                    z1_target = dino_teacher.forward_features(img1_orig)[:, 0, :]
-                else:
-                    z1_target = dino_teacher.forward_features(img1)[:, 0, :]
+                z1_target = vit_forward_tokens(dino_teacher, img1, keep)[:, 0, :]
                 z2 = dino_teacher.forward_features(img2)[:, 0, :]
             z1_target, z2 = z1_target.float(), z2.float()   # hors inference_mode, comme avant
 
             #z1, z2_pred = dino_student_y(img1, y_target, layernorm=layernorm)
             with torch.autocast("cuda", dtype=torch.float16):
-                z1, z2_pred = dino_student_y(img1, y_target, layernorm=layernorm)
+                z1, z2_pred = dino_student_y(img1, y_target, layernorm=layernorm, keep=keep)
                 y_pred = mlp(z1, z2.detach().clone())
 
             '''loss_align = criterion(z2_pred, z2.detach().clone())
@@ -319,6 +336,8 @@ def train_teacher_student_Xattn(
 
                 _atomic_save({
                     "epoch": epoch, "batch": batch_idx + 1,
+                    "patch_only": patch_only,
+                    "drop_inactive": drop_inactive,
                     "student": dino_student_y.state_dict(),
                     "teacher": dino_teacher.state_dict(),
                     "mlp": mlp.state_dict(),

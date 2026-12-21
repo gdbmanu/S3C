@@ -68,7 +68,6 @@ def main():
         random_levels = t["random_levels"],
         fixed_level   = t["fixed_level"],
         zoom          = t["zoom"],
-        img1_orig     = t["img1_orig"]
     )
 
     # ── entraînement ─────────────────────────────────────────────────────
@@ -81,6 +80,8 @@ def main():
         start_center      = t["start_center"],
         layernorm         = m["layernorm"],
         ablation          = m["ablation"],
+        patch_only        = m.get("patch_only", False),
+        drop_inactive     = t.get("drop_inactive", False),
         train_dir         = d["train_dir"],
         val_dir           = d["val_dir"],
         batch_size        = t["batch_size"],

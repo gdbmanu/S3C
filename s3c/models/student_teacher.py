@@ -5,8 +5,10 @@ from copy import deepcopy
 
 
 class ViTBlockWithYFull(nn.Module):
-    def __init__(self, blk):
+    def __init__(self, blk, patch_only=False):
         super().__init__()
+        # patch_only : le token y ne lit que les patch tokens (pas le CLS) dans la cross-attention
+        self.patch_only = patch_only
 
         # --- Image branch (identique au ViT original)
         self.norm1_x = blk.norm1
@@ -45,10 +47,11 @@ class ViTBlockWithYFull(nn.Module):
         y_res = y
         y = self.norm1_y(y)
 
+        kv = x[:, 1:] if self.patch_only else x      # x[:, 0] = CLS
         y_attn, _ = self.cross_attn(
             query=y,
-            key=x, # !!!.detach(),
-            value=x # !!!.detach()
+            key=kv, # !!!.detach(),
+            value=kv # !!!.detach()
         )
         y = y_res + y_attn
 
@@ -58,14 +61,17 @@ class ViTBlockWithYFull(nn.Module):
 
 
 class StudentWithYPredictor(nn.Module):
-    def __init__(self, vit):
+    def __init__(self, vit, patch_only=False):
+        """patch_only : dans chaque bloc, le token y ne lit que les patch tokens (pas le CLS).
+        Simple attribut (pas de paramètre) : le state_dict est identique dans les deux cas."""
         super().__init__()
+        self.patch_only = patch_only
         self.patch_embed = vit.patch_embed
         self.cls_token = vit.cls_token
         self.pos_embed = vit.pos_embed
         self.norm = vit.norm
         self.blocks = nn.ModuleList([
-            ViTBlockWithYFull(blk) for blk in vit.blocks
+            ViTBlockWithYFull(blk, patch_only=patch_only) for blk in vit.blocks
         ])
 
         self.y_proj = nn.Linear(2, vit.embed_dim, bias=False)
@@ -74,8 +80,10 @@ class StudentWithYPredictor(nn.Module):
         # norme spécifique pour le token Y
         self.norm_y = nn.LayerNorm(vit.embed_dim)
 
-    def forward(self, x, y, layernorm=True):
+    def forward(self, x, y, layernorm=True, keep=None):
         """
+        keep : None, ou LongTensor des tokens gardés (CLS = 0 inclus) après ajout du pos_embed
+               (voir active_token_index) : seuls les niveaux actifs de la mosaïque sont traités.
         x : (B, 3, H, W)
         y : (B, 2)        → single view   — comportement single view
             (B, K, 2)     → K views       — prédit K vues simultanément
@@ -91,6 +99,8 @@ class StudentWithYPredictor(nn.Module):
         cls = self.cls_token.expand(B, -1, -1)
         x = torch.cat([cls, x], dim=1)
         x = x + self.pos_embed
+        if keep is not None:
+            x = x.index_select(1, keep)         # chaque token garde son propre encodage de position
 
         # ── token(s) Y ───────────────────────────────────────────────────
         single = y.dim() == 2                   # True si (B, 2), False si (B, K, 2)
@@ -110,6 +120,33 @@ class StudentWithYPredictor(nn.Module):
         z_pred = y.squeeze(1) if single else y  # (B,D) ou (B,K,D)
 
         return x[:, 0], z_pred
+
+
+def active_token_index(level, n_side=16, n_levels=4, device=None):
+    """Indices (CLS = 0 inclus) des tokens des niveaux actifs de la mosaïque fovéale.
+
+    Même convention que FoveatedPyramidTransform(level=k) : quadrants [global | interm.] / [péri. | fovéal]
+    (q = 0, 1, 2, 3), le quadrant q est actif si level >= n_levels - 1 - q :
+      level 0 -> fovéal ; 1 -> + péri-fovéal ; 2 -> + intermédiaire ; 3 -> tout (= aucun token retiré).
+    """
+    g = n_side // 2
+    r, c = torch.meshgrid(torch.arange(n_side), torch.arange(n_side), indexing="ij")
+    q = ((r // g) * 2 + (c // g)).flatten()                       # quadrant de chaque patch (ordre ligne)
+    patches = torch.nonzero(q >= n_levels - 1 - level).flatten() + 1
+    return torch.cat([torch.zeros(1, dtype=torch.long), patches]).to(device)
+
+
+def vit_forward_tokens(vit, x, keep=None):
+    """forward_features d'un ViT timm, en ne gardant que les tokens `keep` après le pos_embed.
+    keep=None : identique à vit.forward_features(x)."""
+    x = vit.patch_embed(x)
+    x = vit._pos_embed(x)
+    if keep is not None:
+        x = x.index_select(1, keep)
+    x = getattr(vit, "patch_drop", nn.Identity())(x)
+    x = getattr(vit, "norm_pre", nn.Identity())(x)
+    x = vit.blocks(x)
+    return vit.norm(x)
 
 
 @torch.no_grad()

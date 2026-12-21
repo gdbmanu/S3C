@@ -91,17 +91,19 @@ def main():
         )
 
     # ── student / teacher / modèle inverse : même construction qu'à l'entraînement ──
-    student = StudentWithYPredictor(deepcopy(base_model))
+    ckpt = torch.load(ckpt_path, map_location="cpu")
+    # patch_only lu dans le checkpoint (absent des anciens checkpoints -> False, comme à leur entraînement)
+    patch_only = ckpt.get("patch_only", False)
+    student = StudentWithYPredictor(deepcopy(base_model), patch_only=patch_only)
     teacher = deepcopy(base_model)
     if not layernorm:
         teacher.norm = nn.Identity()
     mlp = ShiftPredictor(emb_dim=m["emb_dim"], hidden_dim=m["head_hidden_dim"])
 
-    ckpt = torch.load(ckpt_path, map_location="cpu")
     student.load_state_dict(ckpt["student"])
     teacher.load_state_dict(ckpt["teacher"])
     mlp.load_state_dict(ckpt["mlp"])
-    print(f"Checkpoint chargé : {ckpt_path.name} (epoch {ckpt['epoch'] + 1}, batch {ckpt['batch']})")
+    print(f"Checkpoint chargé : {ckpt_path.name} (epoch {ckpt['epoch'] + 1}, batch {ckpt['batch']}, patch_only={patch_only})")
     del ckpt
 
     student, teacher, mlp = student.to(device).eval(), teacher.to(device).eval(), mlp.to(device).eval()

@@ -5,6 +5,7 @@ model:
   transform: fovea      # "fovea" ou "flat"
   layernorm: false
   ablation: false
+  patch_only: true      # le token y ne lit que les patch tokens (pas le CLS) dans la cross-attention
 
 
 training:
@@ -15,6 +16,6 @@ training:
   zoom: 1.5
   start_center: true
   random_levels: true  
-  img1_orig : true
+  drop_inactive: true   # true : niveaux inactifs retirés (tokens), un niveau aléatoire par batch (fovea seulement)
   save_dir: ../checkpoints/checkpoints_teacher_student
 

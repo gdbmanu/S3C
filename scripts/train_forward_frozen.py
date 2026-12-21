@@ -9,7 +9,9 @@ Variante de train_teacher_student.py où :
     y_proj, norm_y, et dans chaque bloc norm1_y, norm2_y, mlp_y, cross_attn.
 
 Optimisations par rapport au script complet :
-  - pas de passage teacher sur la vue 1 (ni sur img1_orig) : un seul passage teacher (vue 2, inference_mode) ;
+  - pas de passage teacher sur la vue 1 : un seul passage teacher (vue 2, inference_mode) ;
+  - training.drop_inactive (hérité de teacher_student.yaml) : niveaux inactifs de la vue 1 retirés (tokens),
+    un niveau aléatoire par batch, au lieu d'être mis à zéro dans les pixels ;
   - la branche image du student n'a aucun paramètre entraînable et son entrée ne requiert pas de gradient :
     autograd ne garde aucune activation pour elle, la rétropropagation ne traverse que la branche y ;
   - l'optimiseur ne contient que les paramètres de la branche y.
@@ -63,7 +65,7 @@ def main():
     from tqdm import tqdm
     from s3c.models.foveated_vit import build_foveated_pos_embed, build_flat_pos_embed
     from s3c.models.heads import ShiftPredictor
-    from s3c.models.student_teacher import StudentWithYPredictor
+    from s3c.models.student_teacher import StudentWithYPredictor, active_token_index
     from s3c.data.datasets import make_pair_dataloader
 
     m, d, t = cfg["model"], cfg["data"], cfg["training"]
@@ -97,7 +99,8 @@ def main():
         build_flat_pos_embed(base_model, base_img_size=m["img_size"], patch_size=m["patch_size"],
                              dest_image_size=m["mosaic_size"])
 
-    student = StudentWithYPredictor(deepcopy(base_model)).to(device)
+    patch_only = m.get("patch_only", False)       # hérité de teacher_student.yaml
+    student = StudentWithYPredictor(deepcopy(base_model), patch_only=patch_only).to(device)
     teacher = deepcopy(base_model).to(device).eval()
     if not layernorm:
         teacher.norm = nn.Identity()
@@ -132,6 +135,9 @@ def main():
                "train_loss_3": [], "val_loss_3": [], "val_baseline": []}
     if t["resume_checkpoint"] is not None:
         ckpt = torch.load(t["resume_checkpoint"], map_location=device)
+        if ckpt.get("patch_only", False) != patch_only:
+            raise ValueError(f"Reprise incohérente : checkpoint patch_only={ckpt.get('patch_only', False)}, "
+                             f"config patch_only={patch_only}")
         student.load_state_dict(ckpt["student"])
         history = ckpt["history"]
         resume_epoch, resume_batch = ckpt["epoch"], ckpt["batch"]
@@ -157,6 +163,23 @@ def main():
                        limit=d["limit"], n_levels=len(m["scales"]), zoom=t["zoom"])
     std_min, std_max = float(t["std_min"]) / t["zoom"], float(t["std_max"]) / t["zoom"]
 
+    # drop_inactive : mosaïque complète en entrée, niveau tiré par batch, tokens inactifs retirés
+    drop_inactive = t.get("drop_inactive", False)
+    n_levels = len(m["scales"])
+    if drop_inactive and transform != "fovea":
+        raise ValueError("drop_inactive n'est disponible qu'avec transform='fovea'")
+    train_levels = (dict(random_levels=False, fixed_level=None) if drop_inactive
+                    else dict(random_levels=t["random_levels"], fixed_level=t["fixed_level"]))
+
+    def batch_keep(img):
+        if not drop_inactive:
+            return None
+        level = int(torch.randint(n_levels, (1,))) if t["random_levels"] else t["fixed_level"]
+        if level is None or level >= n_levels - 1:
+            return None
+        n_side = img.shape[-1] // student.patch_embed.patch_size[0]
+        return active_token_index(level, n_side, n_levels, device=img.device)
+
     def teacher_cls(img):
         with torch.inference_mode(), torch.autocast("cuda", dtype=torch.float16, enabled=use_amp):
             return teacher.forward_features(img)[:, 0, :].float()
@@ -166,8 +189,7 @@ def main():
         mult = (1 - 0.95 ** epoch) / (1 - 0.95 ** max(epochs - 1, 1))
         std = std_min + mult * (std_max - std_min)
         train_loader = make_pair_dataloader(d["train_dir"], std, start_center=t["start_center"],
-                                            batch_size=t["batch_size"], random_levels=t["random_levels"],
-                                            fixed_level=t["fixed_level"], **data_kwargs)
+                                            batch_size=t["batch_size"], **train_levels, **data_kwargs)
         val_loader = make_pair_dataloader(d["val_dir"], std, start_center=t["start_center"],
                                           batch_size=t["batch_size"], random_levels=False,
                                           fixed_level=t["fixed_level"], **data_kwargs)
@@ -182,7 +204,7 @@ def main():
 
             z2 = teacher_cls(img2).clone()                       # clone : sortir de inference_mode
             with torch.autocast("cuda", dtype=torch.float16, enabled=use_amp):
-                _, z2_pred = student(img1, y_target, layernorm=layernorm)
+                _, z2_pred = student(img1, y_target, layernorm=layernorm, keep=batch_keep(img1))
             loss = criterion(z2_pred.float(), z2)
 
             optimizer.zero_grad(set_to_none=True)
@@ -219,7 +241,8 @@ def main():
                              ("val_baseline", val_base)]:
                     history[k].append(v)
 
-                atomic_save({"epoch": epoch, "batch": batch_idx + 1, "frozen_backbone": True,
+                atomic_save({"epoch": epoch, "batch": batch_idx + 1, "frozen_backbone": True, "patch_only": patch_only,
+                             "drop_inactive": drop_inactive,
                              "student": student.state_dict(), "teacher": teacher.state_dict(),
                              "mlp": mlp.state_dict(), "history": history}, ckpt_path)
                 atomic_save({"epoch": epoch, "batch": batch_idx + 1, "optimizer": optimizer.state_dict(),
