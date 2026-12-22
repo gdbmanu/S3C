@@ -135,9 +135,8 @@ def train_teacher_student_Xattn(
     n_levels = data_kwargs.get("n_levels", 4)
     random_levels = data_kwargs.get("random_levels", False)
     fixed_level = data_kwargs.get("fixed_level")
+    transform = data_kwargs.get("transform", "fovea")
     if drop_inactive:
-        if data_kwargs.get("transform", "fovea") != "fovea":
-            raise ValueError("drop_inactive n'est disponible qu'avec transform='fovea'")
         data_kwargs = {**data_kwargs, "random_levels": False, "fixed_level": None}
 
     def batch_keep(img):
@@ -148,7 +147,7 @@ def train_teacher_student_Xattn(
         if level is None or level >= n_levels - 1:
             return None
         n_side = img.shape[-1] // dino_student_y.patch_embed.patch_size[0]
-        return active_token_index(level, n_side, n_levels, device=img.device)
+        return active_token_index(level, n_side, n_levels, device=img.device, transform=transform)
 
     if torch.cuda.is_available():
         torch.backends.cuda.matmul.allow_tf32 = True

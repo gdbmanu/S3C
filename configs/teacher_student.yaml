@@ -16,6 +16,6 @@ training:
   zoom: 1.5
   start_center: true
   random_levels: true  
-  drop_inactive: true   # true : niveaux inactifs retirés (tokens), un niveau aléatoire par batch (fovea seulement)
+  drop_inactive: true   # true : niveaux inactifs retirés (tokens), un niveau aléatoire par batch (fovea et flat)
   save_dir: ../checkpoints/checkpoints_teacher_student
 

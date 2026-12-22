@@ -219,6 +219,13 @@ class FoveatedPyramidTransform:
 
         return mosaic
 
+# Fractions du côté de l'image conservées par niveau en mode flat (carré central).
+# Alignées sur la grille des patches (128 px, patch 8 -> carrés de 8, 12, 14, 16 patches),
+# pour que drop_inactive puisse retirer exactement les tokens masqués (voir active_token_index).
+# Anciennes valeurs (aires 25/50/75 %, non alignées) : (0.5, 0.707, 0.866, 1.0).
+FLAT_KEEP_FRACTIONS = (0.5, 0.75, 0.875, 1.0)
+
+
 class FlatTransform:
     """
     Équivalent 'flat' de FoveatedPyramidTransform.
@@ -226,7 +233,7 @@ class FlatTransform:
     Hors de ce carré central, les pixels sont à zéro (noir, avant normalisation).
     level=None -> image entière (comme level=3 dans la version fovéale).
     """
-    def __init__(self, output_size=128, keep_fractions=(0.5, 0.707, 0.866, 1.0)): #(0.25, 0.5, 0.75, 1.0)):
+    def __init__(self, output_size=128, keep_fractions=FLAT_KEEP_FRACTIONS):
         self.output_size = output_size
         self.keep_fractions = keep_fractions       # indexé par level
         self.n_levels = len(keep_fractions)

@@ -3,6 +3,8 @@ import torch.nn as nn
 
 from copy import deepcopy
 
+from s3c.data.transforms import FLAT_KEEP_FRACTIONS
+
 
 class ViTBlockWithYFull(nn.Module):
     def __init__(self, blk, patch_only=False):
@@ -122,17 +124,26 @@ class StudentWithYPredictor(nn.Module):
         return x[:, 0], z_pred
 
 
-def active_token_index(level, n_side=16, n_levels=4, device=None):
-    """Indices (CLS = 0 inclus) des tokens des niveaux actifs de la mosaïque fovéale.
+def active_token_index(level, n_side=16, n_levels=4, device=None, transform="fovea"):
+    """Indices (CLS = 0 inclus) des tokens des niveaux actifs.
 
-    Même convention que FoveatedPyramidTransform(level=k) : quadrants [global | interm.] / [péri. | fovéal]
-    (q = 0, 1, 2, 3), le quadrant q est actif si level >= n_levels - 1 - q :
+    fovea : même convention que FoveatedPyramidTransform(level=k) : quadrants [global | interm.] /
+      [péri. | fovéal] (q = 0, 1, 2, 3), le quadrant q est actif si level >= n_levels - 1 - q :
       level 0 -> fovéal ; 1 -> + péri-fovéal ; 2 -> + intermédiaire ; 3 -> tout (= aucun token retiré).
+    flat : même convention que FlatTransform(level=k) : carré central de côté
+      FLAT_KEEP_FRACTIONS[level] * n_side patches (8, 12, 14, 16 pour n_side = 16).
     """
-    g = n_side // 2
     r, c = torch.meshgrid(torch.arange(n_side), torch.arange(n_side), indexing="ij")
-    q = ((r // g) * 2 + (c // g)).flatten()                       # quadrant de chaque patch (ordre ligne)
-    patches = torch.nonzero(q >= n_levels - 1 - level).flatten() + 1
+    r, c = r.flatten(), c.flatten()
+    if transform == "flat":
+        side = max(1, round(n_side * FLAT_KEEP_FRACTIONS[level]))
+        lo = (n_side - side) // 2                                  # même centrage que FlatTransform
+        active = (r >= lo) & (r < lo + side) & (c >= lo) & (c < lo + side)
+    else:
+        g = n_side // 2
+        q = (r // g) * 2 + (c // g)                                # quadrant de chaque patch (ordre ligne)
+        active = q >= n_levels - 1 - level
+    patches = torch.nonzero(active).flatten() + 1
     return torch.cat([torch.zeros(1, dtype=torch.long), patches]).to(device)
 
 

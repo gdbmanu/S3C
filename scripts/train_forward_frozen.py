@@ -166,8 +166,6 @@ def main():
     # drop_inactive : mosaïque complète en entrée, niveau tiré par batch, tokens inactifs retirés
     drop_inactive = t.get("drop_inactive", False)
     n_levels = len(m["scales"])
-    if drop_inactive and transform != "fovea":
-        raise ValueError("drop_inactive n'est disponible qu'avec transform='fovea'")
     train_levels = (dict(random_levels=False, fixed_level=None) if drop_inactive
                     else dict(random_levels=t["random_levels"], fixed_level=t["fixed_level"]))
 
@@ -178,7 +176,7 @@ def main():
         if level is None or level >= n_levels - 1:
             return None
         n_side = img.shape[-1] // student.patch_embed.patch_size[0]
-        return active_token_index(level, n_side, n_levels, device=img.device)
+        return active_token_index(level, n_side, n_levels, device=img.device, transform=transform)
 
     def teacher_cls(img):
         with torch.inference_mode(), torch.autocast("cuda", dtype=torch.float16, enabled=use_amp):

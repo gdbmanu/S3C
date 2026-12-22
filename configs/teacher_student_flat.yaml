@@ -1,18 +1,10 @@
+# Teacher-student en version "flat" : hérite de teacher_student.yaml (mêmes paramètres, dont patch_only
+# et drop_inactive) ; seuls changent la transformation et le dossier de sortie.
 defaults:
-  - base
+  - teacher_student
 
 model:
   transform: flat      # "fovea" ou "flat"
-  layernorm: false
-  ablation: false
 
 training:
-  batch_size: 64
-  ema_momentum: 0.9999
-  std_min: 0.1
-  std_max: 0.5
-  zoom: 1.5
-  start_center: true
-  random_levels: true  
   save_dir: ../checkpoints/checkpoints_teacher_student_flat
-
