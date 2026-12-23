@@ -2415,3 +2415,36 @@ class AttentionPooling(nn.Module):
         w = torch.softmax(w, dim=1)
         return (w * z * self.inv_temp).sum(dim=1), w # (B, d)
                 
+
+
+class CLS_decoder(nn.Module):
+    """Décode le CLS en une imagette 64 x 64 x 3 (un niveau de la mosaïque fovéale).
+
+    LayerNorm(768)                       normalisation d'entrée (le CLS brut change d'échelle en from scratch)
+    Linear 768 -> 1536, GELU             expansion
+    Linear 1536 -> 4096, GELU            projection
+    reshape -> 64 x 8 x 8
+    ConvTranspose 64 -> 32 : 16 x 16, GELU
+    ConvTranspose 32 -> 16 : 32 x 32, GELU
+    ConvTranspose 16 -> 3  : 64 x 64     sortie linéaire (pixels normalisés comme l'entrée)
+    """
+    def __init__(self, emb_dim=768, hidden_dim=1536, out_channels=3):
+        super().__init__()
+        self.mlp = nn.Sequential(
+            nn.LayerNorm(emb_dim),
+            nn.Linear(emb_dim, hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, 64 * 8 * 8),
+            nn.GELU(),
+        )
+        self.up = nn.Sequential(
+            nn.ConvTranspose2d(64, 32, kernel_size=4, stride=2, padding=1),            # 16 x 16
+            nn.GELU(),
+            nn.ConvTranspose2d(32, 16, kernel_size=4, stride=2, padding=1),            # 32 x 32
+            nn.GELU(),
+            nn.ConvTranspose2d(16, out_channels, kernel_size=4, stride=2, padding=1),  # 64 x 64
+        )
+
+    def forward(self, z):
+        """z : (B, emb_dim) -> (B, 3, 64, 64)"""
+        return self.up(self.mlp(z).view(-1, 64, 8, 8))

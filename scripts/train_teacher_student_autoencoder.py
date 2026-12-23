@@ -1,0 +1,114 @@
+"""Teacher-student « auto-encodeur », appris from scratch (backbone ViT non pré-entraîné).
+
+Même pipeline que train_teacher_student.py ; seule change la loss sur le CLS de la vue 1 :
+au lieu de MSE(z1, z1 teacher), quatre CLS_decoder (un par niveau de la mosaïque fovéale) prédisent
+depuis z1 les imagettes 64 x 64 des niveaux actifs, et L1 = somme des MSE sur ces niveaux.
+loss = L1 + L2 (forward, y) + L3 (modèle inverse). Voir s3c.utils.training.train_ts_autoencoder.
+
+Exemple (depuis S3C/scripts/) :
+  nice python train_teacher_student_autoencoder.py --config ../configs/teacher_student_autoencoder.yaml
+"""
+import argparse
+from pathlib import Path
+from datetime import datetime
+
+import yaml
+
+from s3c.utils.config import load_config
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", required=True)
+    parser.add_argument("overrides", nargs="*", help="ex: training.epochs=50")
+    args = parser.parse_args()
+
+    cfg = load_config(args.config, args.overrides)
+    print(yaml.dump(cfg, sort_keys=False))
+
+    # imports locaux après lecture de la config
+    import timm
+    import torch.nn as nn
+    from s3c.models.foveated_vit import build_foveated_pos_embed
+    from s3c.models.heads import ShiftPredictor, CLS_decoder
+    from s3c.utils.training import train_ts_autoencoder
+
+    m, d, t = cfg["model"], cfg["data"], cfg["training"]
+    if m["transform"] != "fovea":
+        raise ValueError(f"auto-encodeur : model.transform doit valoir 'fovea', reçu : {m['transform']!r}")
+    run_name = str(t["run_name"]) if t["run_name"] else datetime.now().strftime("%Y%m%d")
+    device = t["device"]
+
+    # ── sauvegarde de la config effectivement utilisée ───────────────────
+    save_dir = Path(t["save_dir"])
+    save_dir.mkdir(parents=True, exist_ok=True)
+    with open(save_dir / f"{run_name}_config.yaml", "w") as f:
+        yaml.dump(cfg, f, sort_keys=False)
+
+    # ── modèle : même construction que train_teacher_student.py ──────────
+    base_model = timm.create_model(m["name"], pretrained=m["pretrained"])   # pretrained: false -> from scratch
+    base_model.patch_embed.strict_img_size = False
+    build_foveated_pos_embed(
+        base_model,
+        base_img_size         = m["img_size"],
+        patch_size            = m["patch_size"],
+        mosaic_sub_patch_grid = m["mosaic_sub_patch_grid"],
+        scales                = m["scales"],
+    )
+
+    mlp = ShiftPredictor(
+        emb_dim    = m["emb_dim"],
+        hidden_dim = m["head_hidden_dim"],
+    ).to(device)
+
+    # un décodeur par niveau, dans l'ordre de la mosaïque : [global, intermédiaire, péri-fovéal, fovéal]
+    decoders = nn.ModuleList([
+        CLS_decoder(emb_dim=m["emb_dim"], hidden_dim=m["decoder_hidden_dim"]) for _ in m["scales"]
+    ])
+
+    data_kwargs = dict(
+        transform     = m["transform"],
+        resolution    = m["mosaic_size"],
+        num_workers   = d["num_workers"],
+        limit         = d["limit"],
+        n_levels      = len(m["scales"]),
+        random_levels = t["random_levels"],
+        fixed_level   = t["fixed_level"],
+        zoom          = t["zoom"],
+    )
+
+    # ── entraînement ─────────────────────────────────────────────────────
+    train_ts_autoencoder(
+        dino_model        = base_model,
+        mlp               = mlp,
+        decoders          = decoders,
+        std_min           = float(t["std_min"]) / t["zoom"],
+        std_max           = float(t["std_max"]) / t["zoom"],
+        data_kwargs       = data_kwargs,
+        start_center      = t["start_center"],
+        layernorm         = m["layernorm"],
+        ablation          = m["ablation"],
+        patch_only        = m.get("patch_only", False),
+        drop_inactive     = t.get("drop_inactive", False),
+        train_dir         = d["train_dir"],
+        val_dir           = d["val_dir"],
+        batch_size        = t["batch_size"],
+        device            = device,
+        epochs            = t["epochs"],
+        lr                = float(t["lr"]),
+        weight_decay      = float(t["weight_decay"]),
+        warmup_epochs     = t["warmup_epochs"],
+        backbone_lr_scale = float(t["backbone_lr_scale"]),
+        head_lr_scale     = float(t["head_lr_scale"]),
+        alpha             = float(t["alpha"]),
+        log_interval      = t["log_interval"],
+        val_batches       = t["val_batches"],
+        ema_momentum      = float(t["ema_momentum"]),
+        save_dir          = str(save_dir),
+        run_name          = run_name,
+        resume_checkpoint = t["resume_checkpoint"],
+    )
+
+
+if __name__ == "__main__":
+    main()

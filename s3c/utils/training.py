@@ -374,6 +374,311 @@ def train_teacher_student_Xattn(
 
 
 
+# ══════════════════════════════════════════════════════════════════════════
+# Variante auto-encodeur : L1 = reconstruction des imagettes de la vue 1 depuis le CLS
+# ══════════════════════════════════════════════════════════════════════════
+_IMAGENET_MEAN = (0.485, 0.456, 0.406)
+_IMAGENET_STD  = (0.229, 0.224, 0.225)
+
+
+def _quadrant_active_from_pixels(img, tol=1e-3):
+    """(B, 4) bool : quadrant [global, interm., péri., fovéal] non mis à zéro par la fovéation.
+    Un quadrant désactivé est noir avant normalisation, donc constant à -mean/std après."""
+    black = (-torch.tensor(_IMAGENET_MEAN, device=img.device) /
+             torch.tensor(_IMAGENET_STD, device=img.device)).view(1, 3, 1, 1)
+    h, w = img.shape[-2] // 2, img.shape[-1] // 2
+    act = []
+    for q in range(4):
+        r, c = divmod(q, 2)
+        quad = img[:, :, r * h:(r + 1) * h, c * w:(c + 1) * w]
+        act.append(((quad - black).abs() > tol).flatten(1).any(1))
+    return torch.stack(act, dim=1)
+
+
+def _reconstruction_loss(decoders, z, img, active, criterion):
+    """L1 : somme sur les niveaux actifs de la MSE entre l'imagette 64x64 de la mosaïque et decoders[q](z).
+    Un décodeur n'est appelé que si son niveau est actif pour au moins un élément du batch,
+    et seulement sur ces éléments. active : (B, 4) bool."""
+    h, w = img.shape[-2] // 2, img.shape[-1] // 2
+    loss = z.new_zeros(())
+    for q, dec in enumerate(decoders):
+        m = active[:, q]
+        if not m.any():
+            continue
+        r, c = divmod(q, 2)
+        target = img[m, :, r * h:(r + 1) * h, c * w:(c + 1) * w]
+        loss = loss + criterion(dec(z[m]).float(), target.float())
+    return loss
+
+
+def train_ts_autoencoder(
+        dino_model, mlp, decoders, std_min, std_max,
+        data_kwargs=None,
+        start_center=True, layernorm=False, ablation=False,
+        patch_only=False,         # le token y ne lit que les patch tokens (pas le CLS)
+        drop_inactive=False,      # niveaux inactifs retirés (tokens) au lieu d'être mis à zéro (pixels)
+        train_dir="", val_dir="",
+        batch_size=32, device="cuda", epochs=10,
+        lr=1e-4, weight_decay=1e-4, warmup_epochs=5,
+        backbone_lr_scale=1.0, head_lr_scale=0.1,
+        alpha=1e-6,               # learning rate des décodeurs CLS (L1)
+        log_interval=100, val_batches=5, ema_momentum=0.996,
+        save_dir="../checkpoints/checkpoints_ts_autoencoder",
+        run_name=None,            # None -> horodatage automatique
+        resume_checkpoint=None,   # epoch et batch sont lus dans le checkpoint
+    ):
+    """Comme train_teacher_student_Xattn, sauf la loss sur le CLS de la vue 1 :
+      L1 = somme, sur les niveaux actifs de la vue 1, de MSE(decoders[q](z1), imagette q)   (au lieu de
+           MSE(z1, z1 teacher)) ; le teacher (EMA du student) ne sert plus que pour la cible z2 de L2 ;
+      L2 = MSE(z2_pred, z2 teacher)        (inchangée)
+      L3 = MSE(mlp(z1, z2), y)             (inchangée, modèle inverse)
+    loss = L1 + L2 + L3 (ablation : L1 + L2). Mosaïque fovéale uniquement (4 imagettes 64 x 64).
+    Colonnes du log : loss_1 = L2 (alignement), loss_2 = L3 (shift), loss_3 = L1 (reconstruction),
+    même ordre que train_teacher_student_Xattn.
+    """
+    os.makedirs(save_dir, exist_ok=True)
+    run_name = run_name or datetime.now().strftime("%Y%m%d")
+    ckpt_path  = os.path.join(save_dir, f"{run_name}_checkpoint.pt")
+    optim_path = _optim_path(ckpt_path)
+    log_path   = os.path.join(save_dir, f"{run_name}_training_log.csv")
+
+    data_kwargs = data_kwargs or {}
+    if data_kwargs.get("transform", "fovea") != "fovea":
+        raise ValueError("train_ts_autoencoder : mosaïque fovéale uniquement (transform='fovea')")
+    val_data_kwargs = {**data_kwargs, "random_levels": False}
+
+    # drop_inactive : le dataset renvoie la mosaïque complète, le niveau est tiré ici, un par batch,
+    # et seuls les tokens des niveaux actifs sont traités par le student.
+    n_levels = data_kwargs.get("n_levels", 4)
+    random_levels = data_kwargs.get("random_levels", False)
+    fixed_level = data_kwargs.get("fixed_level")
+    if drop_inactive:
+        data_kwargs = {**data_kwargs, "random_levels": False, "fixed_level": None}
+
+    def batch_level_and_keep(img):
+        """(niveaux actifs (B, 4) bool, tokens gardés ou None) pour ce batch."""
+        if not drop_inactive:
+            return _quadrant_active_from_pixels(img), None       # niveaux tirés par image dans le dataset
+        level = int(torch.randint(n_levels, (1,))) if random_levels else fixed_level
+        if level is None or level >= n_levels - 1:
+            return torch.ones(img.shape[0], 4, dtype=torch.bool, device=img.device), None
+        active = torch.tensor([q >= n_levels - 1 - level for q in range(4)], device=img.device)
+        n_side = img.shape[-1] // dino_student_y.patch_embed.patch_size[0]
+        keep = active_token_index(level, n_side, n_levels, device=img.device)
+        return active.expand(img.shape[0], 4), keep
+
+    if torch.cuda.is_available():
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+
+    dino_student_y = StudentWithYPredictor(deepcopy(dino_model), patch_only=patch_only).to(device)
+    dino_teacher = deepcopy(dino_model).to(device)
+    if not layernorm:
+        dino_teacher.norm = nn.Identity()
+    for p in dino_teacher.parameters():
+        p.requires_grad = False
+    decoders = decoders.to(device)
+
+    backbone_params, head_params = split_backbone_head_params(dino_student_y)
+
+    optimizer = torch.optim.AdamW(
+        [
+            {"params": backbone_params,       "lr": lr * backbone_lr_scale},
+            {"params": head_params,           "lr": lr * head_lr_scale},
+            {"params": mlp.parameters(),      "lr": lr},
+            {"params": decoders.parameters(), "lr": alpha},
+        ],
+        weight_decay=weight_decay,
+    )
+    scheduler = LinearLR(optimizer, start_factor=0.1, total_iters=warmup_epochs)
+
+    try:
+        scaler = torch.amp.GradScaler("cuda")      # PyTorch >= 2.3
+    except AttributeError:
+        scaler = torch.cuda.amp.GradScaler()       # PyTorch plus ancien
+
+    # --- Chargement du checkpoint ---
+    resume_epoch, resume_batch = 0, 0
+    if resume_checkpoint is not None:
+        ckpt = torch.load(resume_checkpoint, map_location=device)
+        if ckpt.get("patch_only", False) != patch_only:
+            raise ValueError(f"Reprise incohérente : checkpoint patch_only={ckpt.get('patch_only', False)}, "
+                             f"config patch_only={patch_only}")
+        dino_student_y.load_state_dict(ckpt["student"])
+        dino_teacher.load_state_dict(ckpt["teacher"])
+        mlp.load_state_dict(ckpt["mlp"])
+        decoders.load_state_dict(ckpt["decoders"])
+        history = ckpt["history"]
+        resume_epoch, resume_batch = ckpt["epoch"], ckpt["batch"]
+        del ckpt
+
+        optim_file = _optim_path(resume_checkpoint)
+        opt = torch.load(optim_file, map_location=device) if os.path.exists(optim_file) else None
+        if opt is not None and (opt["epoch"], opt["batch"]) == (resume_epoch, resume_batch):
+            optimizer.load_state_dict(opt["optimizer"])
+            scheduler.load_state_dict(opt["scheduler"])
+            scaler.load_state_dict(opt["scaler"])
+        else:
+            print("État de l'optimiseur absent ou incohérent : optimiseur réinitialisé")
+            for _ in range(resume_epoch):
+                scheduler.step()
+        del opt
+        torch.cuda.empty_cache()
+        print(f"Reprise à l'epoch {resume_epoch + 1}, batch {resume_batch}")
+    else:
+        history = {"epoch": [], "batch": [],
+                   "train_loss_1": [], "val_loss_1": [],
+                   "train_loss_2": [], "val_loss_2": [],
+                   "train_loss_3": [], "val_loss_3": []}
+    print(f"LR courante : {scheduler.get_last_lr()}")
+
+    criterion = nn.MSELoss()
+    dino_teacher.eval()
+
+    for epoch in range(resume_epoch, epochs):
+        if torch.cuda.is_available():
+            torch.cuda.reset_peak_memory_stats()
+        dino_student_y.train()
+        mlp.train()
+        decoders.train()
+        running_loss_1 = 0.0
+        running_loss_2 = 0.0
+        running_loss_3 = 0.0
+
+        mult = (1 - 0.95**epoch) / (1 - 0.95**max(epochs - 1, 1))
+        std = std_min + mult * (std_max - std_min)
+
+        train_loader = make_pair_dataloader(train_dir, std, start_center=start_center, batch_size=batch_size, **data_kwargs)
+        val_loader = make_pair_dataloader(val_dir, std, start_center=start_center, batch_size=batch_size, **val_data_kwargs)
+
+        pbar = tqdm(train_loader, desc=f"Epoch {epoch+1}/{epochs}")
+        for batch_idx, (img1, img2, y_target) in enumerate(pbar):
+
+            # --- Skip des batches déjà traités à l'epoch de reprise ---
+            if epoch == resume_epoch and batch_idx < resume_batch:
+                if batch_idx % 1000 == 0:
+                    print(f"  Skip batch {batch_idx}/{resume_batch}...")
+                del img1, img2, y_target
+                continue
+
+            img1, img2, y_target = img1.to(device), img2.to(device), y_target.to(device)
+            active, keep = batch_level_and_keep(img1)
+
+            # teacher : seulement la cible z2 (vue 2 complète) ; plus de z1 teacher
+            with torch.inference_mode(), torch.autocast("cuda", dtype=torch.float16):
+                z2 = dino_teacher.forward_features(img2)[:, 0, :]
+            z2 = z2.float()                                  # hors inference_mode
+
+            with torch.autocast("cuda", dtype=torch.float16):
+                z1, z2_pred = dino_student_y(img1, y_target, layernorm=layernorm, keep=keep)
+                y_pred = mlp(z1, z2.detach().clone())
+                loss_rec = _reconstruction_loss(decoders, z1, img1, active, criterion)
+
+            loss_align = criterion(z2_pred.float(), z2.detach().clone())
+            running_loss_1 += loss_align.item()
+
+            loss_shift = criterion(y_pred.float(), y_target)
+            running_loss_2 += loss_shift.item()
+
+            running_loss_3 += loss_rec.item()
+
+            if ablation:
+                loss = loss_align + loss_rec
+            else:
+                loss = loss_align + loss_shift + loss_rec
+
+            optimizer.zero_grad(set_to_none=True)
+            scaler.scale(loss).backward()
+            scaler.step(optimizer)
+            scaler.update()
+
+            update_ema_student_teacher(dino_student_y, dino_teacher, momentum=ema_momentum)
+
+            del img1, img2, y_pred, y_target, z1, z2, z2_pred
+            del loss_align, loss_shift, loss_rec, loss
+
+            if ((batch_idx + 1) % log_interval == 0):
+                avg_loss_1 = running_loss_1 / log_interval
+                avg_loss_2 = running_loss_2 / log_interval
+                avg_loss_3 = running_loss_3 / log_interval
+                running_loss_1 = 0.0
+                running_loss_2 = 0.0
+                running_loss_3 = 0.0
+                pbar.set_postfix({"align/shift/rec": f"{avg_loss_1:.4f} / {avg_loss_2:.4f} / {avg_loss_3:.4f}"})
+
+                dino_student_y.eval()
+                mlp.eval()
+                decoders.eval()
+                val_loss_1 = val_loss_2 = val_loss_3 = 0.0
+                val_iter = iter(val_loader)
+                with torch.inference_mode():
+                    for _ in range(val_batches):
+                        img1, img2, y_target = next(val_iter)
+                        img1, img2, y_target = img1.to(device), img2.to(device), y_target.to(device)
+                        z1, z2_pred = dino_student_y(img1, y_target, layernorm=layernorm)
+                        z2 = dino_teacher.forward_features(img2)[:, 0, :]
+                        val_loss_1 += criterion(z2_pred, z2).item()
+                        y_pred = mlp(z1, z2)
+                        val_loss_2 += criterion(y_pred, y_target).item()
+                        val_loss_3 += _reconstruction_loss(
+                            decoders, z1, img1, _quadrant_active_from_pixels(img1), criterion).item()
+
+                val_loss_1 /= val_batches
+                val_loss_2 /= val_batches
+                val_loss_3 /= val_batches
+                print(f"Validation losses (align/shift/rec): {val_loss_1:.4f} / {val_loss_2:.4f} / {val_loss_3:.4f}")
+
+                history["epoch"].append(epoch + 1)
+                history["batch"].append(batch_idx + 1)
+                history["train_loss_1"].append(avg_loss_1)
+                history["train_loss_2"].append(avg_loss_2)
+                history["train_loss_3"].append(avg_loss_3)
+                history["val_loss_1"].append(val_loss_1)
+                history["val_loss_2"].append(val_loss_2)
+                history["val_loss_3"].append(val_loss_3)
+
+                _atomic_save({
+                    "epoch": epoch, "batch": batch_idx + 1,
+                    "autoencoder": True,
+                    "patch_only": patch_only,
+                    "drop_inactive": drop_inactive,
+                    "student": dino_student_y.state_dict(),
+                    "teacher": dino_teacher.state_dict(),
+                    "mlp": mlp.state_dict(),
+                    "decoders": decoders.state_dict(),
+                    "history": history,
+                }, ckpt_path)
+
+                _atomic_save({
+                    "epoch": epoch, "batch": batch_idx + 1,
+                    "optimizer": optimizer.state_dict(),
+                    "scheduler": scheduler.state_dict(),
+                    "scaler": scaler.state_dict(),
+                }, optim_path)
+
+                pd.DataFrame(history).to_csv(log_path, index=False)
+
+                del img1, img2, y_pred, y_target, z1, z2, z2_pred
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+
+                dino_student_y.train()
+                mlp.train()
+                decoders.train()
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            print("Peak MB:", torch.cuda.max_memory_allocated() / 1024**2)
+        scheduler.step()
+
+    if os.path.exists(optim_path):
+        os.remove(optim_path)
+        print(f"Fichier optimiseur supprimé : {optim_path}")
+    print(f"✅ Entraînement terminé.")
+    return dino_student_y, dino_teacher, mlp, decoders, history
+
+
+
 @torch.no_grad()
 def _evaluate(dino_model, linear_head, loader, criterion, device, amp_dtype, use_amp, max_batches=None):
     """Loss et top-1 (%) sur max_batches batchs du loader (None = tout le loader)."""
