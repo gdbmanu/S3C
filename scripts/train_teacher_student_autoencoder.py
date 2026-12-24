@@ -6,7 +6,8 @@ depuis z1 les imagettes 64 x 64 des niveaux actifs, et L1 = somme des MSE sur ce
 loss = L1 + L2 (forward, y) + L3 (modèle inverse). Voir s3c.utils.training.train_ts_autoencoder.
 
 model.pretrained_backbone : checkpoint de student_pretrain.py ; le backbone et les décodeurs en sont
-chargés, et le learning rate des décodeurs passe de training.alpha à training.alpha_pretrained.
+chargés, et le backbone comme les décodeurs apprennent à training.alpha_backbone_finetuning ;
+la branche forward (cross-attention) et le modèle inverse restent à training.lr.
 
 Exemple (depuis S3C/scripts/) :
   nice python train_teacher_student_autoencoder.py --config ../configs/teacher_student_autoencoder.yaml
@@ -72,14 +73,17 @@ def main():
 
     # ── backbone et décodeurs pré-entraînés (student_pretrain.py) ─────────
     alpha = float(t["alpha"])
+    backbone_lr_scale = float(t["backbone_lr_scale"])
     if m.get("pretrained_backbone"):
         ckpt = torch.load(m["pretrained_backbone"], map_location="cpu")
         if ckpt.get("layernorm", False) != m["layernorm"]:
             raise ValueError(f"pré-entraînement layernorm={ckpt.get('layernorm')}, config layernorm={m['layernorm']}")
         base_model.load_state_dict(ckpt["backbone"])
         decoders.load_state_dict(ckpt["decoders"])
-        alpha = float(t["alpha_pretrained"])
-        print(f"Backbone et décodeurs chargés depuis {m['pretrained_backbone']} ; alpha = {alpha}")
+        alpha = float(t["alpha_backbone_finetuning"])               # décodeurs
+        backbone_lr_scale = alpha / float(t["lr"])                  # backbone au même learning rate
+        print(f"Backbone et décodeurs chargés depuis {m['pretrained_backbone']} ; "
+              f"lr backbone = lr décodeurs = {alpha}")
         del ckpt
 
     data_kwargs = dict(
@@ -114,7 +118,7 @@ def main():
         lr                = float(t["lr"]),
         weight_decay      = float(t["weight_decay"]),
         warmup_epochs     = t["warmup_epochs"],
-        backbone_lr_scale = float(t["backbone_lr_scale"]),
+        backbone_lr_scale = backbone_lr_scale,
         head_lr_scale     = float(t["head_lr_scale"]),
         alpha             = alpha,
         log_interval      = t["log_interval"],
