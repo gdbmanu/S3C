@@ -7,9 +7,12 @@ defaults:
 model:
   pretrained: false          # from scratch
   decoder_hidden_dim: 1536   # CLS_decoder : 768 -> 1536 -> 4096 -> 64x8x8 -> ... -> 3x64x64
+  pretrained_backbone: null  # checkpoint de student_pretrain.py (backbone + décodeurs) ; null = from scratch
 
 training:
-  backbone_lr_scale: 1.0     # from scratch : le backbone apprend au rythme de base (0.01 = fine-tuning)
+  backbone_lr_scale: 0.1     # backbone plus rigide : lr x 0.1
+  head_lr_scale: 1.0         # branche forward (cross-attention, y) au rythme de base, comme le modèle inverse
   ema_momentum: 0.996        # teacher EMA qui suit le student (0.9999 = quasi figé)
   alpha: 1.0e-4              # learning rate des 4 décodeurs CLS (L1)
+  alpha_pretrained: 1.0e-5   # learning rate des décodeurs à la place d'alpha si pretrained_backbone est donné
   save_dir: ../checkpoints/checkpoints_ts_autoencoder

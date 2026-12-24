@@ -201,18 +201,20 @@ class FoveatedPairDataset(Dataset):
         return len(self.base_dataset)
 
 class FoveatedSingleDataset(Dataset):
-    """Une seule vue par image, fixée en (sx, sy) (défaut : centre), sans tirage aléatoire.
+    """Une seule vue par image, fixée en (sx, sy) (défaut : centre), ou tirée au hasard si center=None.
 
     Même chaîne que la vue 1 de FoveatedPairDataset (ShiftZoomUplet -> fovéation -> normalisation),
     pour tester le student avec un déplacement imposé.
     level : niveau de fovéation (None -> information complète, comme la validation).
+    center=None : centre tiré pour chaque image, (sx, sy) ~ N(0, std) tronqué à [-1, 1]
+                  (comme les vues non centrées de FoveatedPairDataset).
     Retourne (img, label).
     """
     def __init__(self, root, zoom, transform="fovea", output_size=128,
-                 level=None, center=(0.0, 0.0), limit=None):
+                 level=None, center=(0.0, 0.0), std=0.0, limit=None):
         self.base_dataset = datasets.ImageFolder(root, transform=None)
-        self.shiftzoom_transform = ShiftZoomUplet(zoom=zoom, std=0.0, n_uplet=1)
-        self.center = (float(center[0]), float(center[1]))
+        self.shiftzoom_transform = ShiftZoomUplet(zoom=zoom, std=std, n_uplet=1)
+        self.center = None if center is None else (float(center[0]), float(center[1]))
 
         if transform == "fovea":
             self.fovea_transform = FoveatedPyramidTransform(output_size=output_size)
@@ -236,7 +238,8 @@ class FoveatedSingleDataset(Dataset):
         for attempt in range(max_retries):
             try:
                 img, label = self.base_dataset[idx]
-                view, _, _, _ = self.shiftzoom_transform(img, views_list=[self.center])[0]
+                views_list = None if self.center is None else [self.center]
+                view, _, _, _ = self.shiftzoom_transform(img, views_list=views_list)[0]
                 if self.level is None:
                     view = self.fovea_transform(view)
                 else:

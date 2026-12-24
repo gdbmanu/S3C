@@ -12,7 +12,8 @@ import pandas as pd
 
 from s3c.models.student_teacher import (StudentWithYPredictor, update_ema_student_teacher,
                                        active_token_index, vit_forward_tokens)
-from s3c.data.datasets import make_pair_dataloader, make_dataloader
+from s3c.data.datasets import make_pair_dataloader, make_dataloader, FoveatedSingleDataset
+from torch.utils.data import DataLoader
 
 from torch.optim.lr_scheduler import LinearLR, CosineAnnealingLR, SequentialLR
 
@@ -676,6 +677,169 @@ def train_ts_autoencoder(
         print(f"Fichier optimiseur supprimé : {optim_path}")
     print(f"✅ Entraînement terminé.")
     return dino_student_y, dino_teacher, mlp, decoders, history
+
+
+
+def _vit_cls(vit, x, layernorm=False):
+    """CLS de sortie d'un ViT timm ; layernorm=False : sans la norme finale, comme le z1 du student."""
+    x = vit._pos_embed(vit.patch_embed(x))
+    x = getattr(vit, "patch_drop", nn.Identity())(x)
+    x = getattr(vit, "norm_pre", nn.Identity())(x)
+    x = vit.blocks(x)
+    return (vit.norm(x) if layernorm else x)[:, 0]
+
+
+def pretrain_autoencoder(
+        vit, decoders, std,
+        zoom=1.5, transform="fovea", resolution=128,
+        layernorm=False,
+        train_dir="", val_dir="", num_workers=4, limit=None,
+        batch_size=64, device="cuda", epochs=60,
+        lr=1e-4, weight_decay=1e-4, warmup_epochs=5,
+        alpha=1e-4,               # learning rate des décodeurs CLS
+        log_interval=100, val_batches=5,
+        save_dir="../checkpoints/checkpoints_ts_autoencoder",
+        run_name=None,
+        resume_checkpoint=None,
+    ):
+    """Pré-entraînement auto-encodeur du backbone ViT seul (ni token y, ni modèle inverse, ni teacher).
+    Une vue complète par image (4 niveaux actifs), centre ~ N(0, std) fixe (pas de curriculum) ;
+    loss = somme sur les 4 niveaux de MSE(decoders[q](CLS), imagette q).
+    Le checkpoint ({run_name}_pretrain_checkpoint.pt) contient le backbone ("backbone", state_dict du ViT
+    timm, pos embed fovéal compris) et les décodeurs, à charger dans train_teacher_student_autoencoder.py.
+    """
+    if transform != "fovea":
+        raise ValueError("pretrain_autoencoder : mosaïque fovéale uniquement (transform='fovea')")
+    os.makedirs(save_dir, exist_ok=True)
+    run_name = run_name or datetime.now().strftime("%Y%m%d")
+    ckpt_path  = os.path.join(save_dir, f"{run_name}_pretrain_checkpoint.pt")
+    optim_path = _optim_path(ckpt_path)
+    log_path   = os.path.join(save_dir, f"{run_name}_pretrain_training_log.csv")
+
+    if torch.cuda.is_available():
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+
+    vit = vit.to(device)
+    decoders = decoders.to(device)
+
+    optimizer = torch.optim.AdamW(
+        [
+            {"params": vit.parameters(),      "lr": lr},
+            {"params": decoders.parameters(), "lr": alpha},
+        ],
+        weight_decay=weight_decay,
+    )
+    scheduler = LinearLR(optimizer, start_factor=0.1, total_iters=warmup_epochs)
+    try:
+        scaler = torch.amp.GradScaler("cuda")      # PyTorch >= 2.3
+    except AttributeError:
+        scaler = torch.cuda.amp.GradScaler()       # PyTorch plus ancien
+
+    resume_epoch, resume_batch = 0, 0
+    if resume_checkpoint is not None:
+        ckpt = torch.load(resume_checkpoint, map_location=device)
+        vit.load_state_dict(ckpt["backbone"])
+        decoders.load_state_dict(ckpt["decoders"])
+        history = ckpt["history"]
+        resume_epoch, resume_batch = ckpt["epoch"], ckpt["batch"]
+        del ckpt
+        optim_file = _optim_path(resume_checkpoint)
+        opt = torch.load(optim_file, map_location=device) if os.path.exists(optim_file) else None
+        if opt is not None and (opt["epoch"], opt["batch"]) == (resume_epoch, resume_batch):
+            optimizer.load_state_dict(opt["optimizer"])
+            scheduler.load_state_dict(opt["scheduler"])
+            scaler.load_state_dict(opt["scaler"])
+        else:
+            print("État de l'optimiseur absent ou incohérent : optimiseur réinitialisé")
+            for _ in range(resume_epoch):
+                scheduler.step()
+        del opt
+        print(f"Reprise à l'epoch {resume_epoch + 1}, batch {resume_batch}")
+    else:
+        history = {"epoch": [], "batch": [], "train_loss": [], "val_loss": []}
+    print(f"LR courante : {scheduler.get_last_lr()}")
+
+    def loader(root):
+        ds = FoveatedSingleDataset(root, zoom=zoom, transform=transform, output_size=resolution,
+                                   level=None, center=None, std=std, limit=limit)
+        return DataLoader(ds, batch_size=batch_size, shuffle=True, num_workers=num_workers)
+    train_loader, val_loader = loader(train_dir), loader(val_dir)
+
+    criterion = nn.MSELoss()
+    all_active = None
+
+    for epoch in range(resume_epoch, epochs):
+        vit.train()
+        decoders.train()
+        running = 0.0
+        pbar = tqdm(train_loader, desc=f"Epoch {epoch+1}/{epochs}")
+        for batch_idx, (img, _) in enumerate(pbar):
+            if epoch == resume_epoch and batch_idx < resume_batch:
+                continue
+            img = img.to(device)
+            if all_active is None or all_active.shape[0] != img.shape[0]:
+                all_active = torch.ones(img.shape[0], 4, dtype=torch.bool, device=device)
+
+            with torch.autocast("cuda", dtype=torch.float16):
+                z = _vit_cls(vit, img, layernorm)
+                loss = _reconstruction_loss(decoders, z, img, all_active, criterion)
+            running += loss.item()
+
+            optimizer.zero_grad(set_to_none=True)
+            scaler.scale(loss).backward()
+            scaler.step(optimizer)
+            scaler.update()
+            del img, z, loss
+
+            if (batch_idx + 1) % log_interval == 0:
+                avg = running / log_interval
+                running = 0.0
+                vit.eval()
+                decoders.eval()
+                val_loss = 0.0
+                val_iter = iter(val_loader)
+                with torch.inference_mode():
+                    for _ in range(val_batches):
+                        img, _ = next(val_iter)
+                        img = img.to(device)
+                        act = torch.ones(img.shape[0], 4, dtype=torch.bool, device=device)
+                        val_loss += _reconstruction_loss(decoders, _vit_cls(vit, img, layernorm),
+                                                         img, act, criterion).item()
+                val_loss /= val_batches
+                pbar.set_postfix({"rec": f"{avg:.4f}"})
+                print(f"Reconstruction train / val : {avg:.4f} / {val_loss:.4f}")
+
+                history["epoch"].append(epoch + 1)
+                history["batch"].append(batch_idx + 1)
+                history["train_loss"].append(avg)
+                history["val_loss"].append(val_loss)
+
+                _atomic_save({
+                    "epoch": epoch, "batch": batch_idx + 1,
+                    "pretrain": True, "layernorm": layernorm,
+                    "backbone": vit.state_dict(),
+                    "decoders": decoders.state_dict(),
+                    "history": history,
+                }, ckpt_path)
+                _atomic_save({
+                    "epoch": epoch, "batch": batch_idx + 1,
+                    "optimizer": optimizer.state_dict(),
+                    "scheduler": scheduler.state_dict(),
+                    "scaler": scaler.state_dict(),
+                }, optim_path)
+                pd.DataFrame(history).to_csv(log_path, index=False)
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                vit.train()
+                decoders.train()
+
+        scheduler.step()
+
+    if os.path.exists(optim_path):
+        os.remove(optim_path)
+    print(f"✅ Pré-entraînement terminé : {ckpt_path}")
+    return vit, decoders, history
 
 
 
