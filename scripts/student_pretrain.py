@@ -2,8 +2,8 @@
 train_teacher_student_autoencoder.py).
 
 ViT de base + 4 CLS_decoder seulement : ni token y, ni modèle inverse, ni teacher.
-Une vue complète par image (pas de random_levels), centre ~ N(0, std_max / zoom) fixe (pas de curriculum),
-loss = somme sur les 4 niveaux de la MSE entre l'imagette 64 x 64 et sa reconstruction depuis le CLS.
+Une vue par image (niveau aléatoire si random_levels, comme le teacher-student), centre ~ N(0, std_max / zoom) fixe (pas de curriculum),
+loss = somme sur les niveaux actifs de la MSE entre l'imagette 64 x 64 et sa reconstruction depuis le CLS.
 Sauvegarde : {save_dir}/{run_name}_pretrain_checkpoint.pt (clés "backbone" et "decoders"),
 à donner ensuite à model.pretrained_backbone de teacher_student_autoencoder.yaml.
 
@@ -66,6 +66,9 @@ def main():
         transform         = m["transform"],
         resolution        = m["mosaic_size"],
         layernorm         = m["layernorm"],
+        random_levels     = t["random_levels"],
+        drop_inactive     = t.get("drop_inactive", False),
+        n_levels          = len(m["scales"]),
         train_dir         = d["train_dir"],
         val_dir           = d["val_dir"],
         num_workers       = d["num_workers"],

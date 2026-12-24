@@ -491,7 +491,13 @@ def train_ts_autoencoder(
         ],
         weight_decay=weight_decay,
     )
-    scheduler = LinearLR(optimizer, start_factor=0.1, total_iters=warmup_epochs)
+    # warmup linéaire puis cosinus jusqu'à 0 à la dernière époque (train_teacher_student_Xattn : warmup seul)
+    scheduler = SequentialLR(
+        optimizer,
+        schedulers=[LinearLR(optimizer, start_factor=0.1, total_iters=max(warmup_epochs, 1)),
+                    CosineAnnealingLR(optimizer, T_max=max(epochs - warmup_epochs, 1))],
+        milestones=[max(warmup_epochs, 1)],
+    )
 
     try:
         scaler = torch.amp.GradScaler("cuda")      # PyTorch >= 2.3
@@ -680,9 +686,12 @@ def train_ts_autoencoder(
 
 
 
-def _vit_cls(vit, x, layernorm=False):
-    """CLS de sortie d'un ViT timm ; layernorm=False : sans la norme finale, comme le z1 du student."""
+def _vit_cls(vit, x, layernorm=False, keep=None):
+    """CLS de sortie d'un ViT timm ; layernorm=False : sans la norme finale, comme le z1 du student.
+    keep : tokens gardés après le pos embed (drop_inactive), None = tous."""
     x = vit._pos_embed(vit.patch_embed(x))
+    if keep is not None:
+        x = x.index_select(1, keep)
     x = getattr(vit, "patch_drop", nn.Identity())(x)
     x = getattr(vit, "norm_pre", nn.Identity())(x)
     x = vit.blocks(x)
@@ -693,6 +702,9 @@ def pretrain_autoencoder(
         vit, decoders, std,
         zoom=1.5, transform="fovea", resolution=128,
         layernorm=False,
+        random_levels=False,      # niveau de fovéation tiré au hasard (comme la vue 1 du teacher-student)
+        drop_inactive=False,      # niveau tiré par batch, tokens inactifs retirés (sinon : par image, pixels à zéro)
+        n_levels=4,
         train_dir="", val_dir="", num_workers=4, limit=None,
         batch_size=64, device="cuda", epochs=60,
         lr=1e-4, weight_decay=1e-4, warmup_epochs=5,
@@ -703,8 +715,12 @@ def pretrain_autoencoder(
         resume_checkpoint=None,
     ):
     """Pré-entraînement auto-encodeur du backbone ViT seul (ni token y, ni modèle inverse, ni teacher).
-    Une vue complète par image (4 niveaux actifs), centre ~ N(0, std) fixe (pas de curriculum) ;
-    loss = somme sur les 4 niveaux de MSE(decoders[q](CLS), imagette q).
+    Une vue par image, centre ~ N(0, std) fixe (pas de curriculum) ;
+    loss = somme sur les niveaux actifs de MSE(decoders[q](CLS), imagette q).
+    random_levels=False : vue complète (4 niveaux actifs). random_levels=True : niveau tiré au hasard,
+    par batch avec drop_inactive (tokens inactifs retirés), sinon par image (niveaux inactifs mis au noir).
+    Learning rate : warmup linéaire (warmup_epochs) puis décroissance cosinus jusqu'à 0 à la dernière époque.
+    La validation se fait sur des vues complètes.
     Le checkpoint ({run_name}_pretrain_checkpoint.pt) contient le backbone ("backbone", state_dict du ViT
     timm, pos embed fovéal compris) et les décodeurs, à charger dans train_teacher_student_autoencoder.py.
     """
@@ -730,7 +746,12 @@ def pretrain_autoencoder(
         ],
         weight_decay=weight_decay,
     )
-    scheduler = LinearLR(optimizer, start_factor=0.1, total_iters=warmup_epochs)
+    scheduler = SequentialLR(
+        optimizer,
+        schedulers=[LinearLR(optimizer, start_factor=0.1, total_iters=max(warmup_epochs, 1)),
+                    CosineAnnealingLR(optimizer, T_max=max(epochs - warmup_epochs, 1))],
+        milestones=[max(warmup_epochs, 1)],
+    )
     try:
         scaler = torch.amp.GradScaler("cuda")      # PyTorch >= 2.3
     except AttributeError:
@@ -767,7 +788,30 @@ def pretrain_autoencoder(
     train_loader, val_loader = loader(train_dir), loader(val_dir)
 
     criterion = nn.MSELoss()
-    all_active = None
+    black = (-torch.tensor(_IMAGENET_MEAN, device=device) / torch.tensor(_IMAGENET_STD, device=device)).view(3, 1, 1)
+    n_side = None
+
+    def batch_levels(img):
+        """(niveaux actifs (B, 4) bool, image éventuellement masquée, tokens gardés ou None)."""
+        B = img.shape[0]
+        if not random_levels:
+            return torch.ones(B, 4, dtype=torch.bool, device=device), img, None
+        q = torch.arange(4, device=device)
+        if drop_inactive:
+            level = int(torch.randint(n_levels, (1,)))
+            active = (q >= n_levels - 1 - level).expand(B, 4)
+            keep = None
+            if level < n_levels - 1:
+                keep = active_token_index(level, n_side, n_levels, device=device)
+            return active, img, keep
+        level = torch.randint(n_levels, (B, 1), device=device)        # un niveau par image
+        active = q[None] >= n_levels - 1 - level
+        img = img.clone()
+        h, w = img.shape[-2] // 2, img.shape[-1] // 2
+        for k in range(4):
+            r, c = divmod(k, 2)
+            img[~active[:, k], :, r * h:(r + 1) * h, c * w:(c + 1) * w] = black
+        return active, img, None
 
     for epoch in range(resume_epoch, epochs):
         vit.train()
@@ -778,12 +822,13 @@ def pretrain_autoencoder(
             if epoch == resume_epoch and batch_idx < resume_batch:
                 continue
             img = img.to(device)
-            if all_active is None or all_active.shape[0] != img.shape[0]:
-                all_active = torch.ones(img.shape[0], 4, dtype=torch.bool, device=device)
+            if n_side is None:
+                n_side = img.shape[-1] // vit.patch_embed.patch_size[0]
+            active, img, keep = batch_levels(img)
 
             with torch.autocast("cuda", dtype=torch.float16):
-                z = _vit_cls(vit, img, layernorm)
-                loss = _reconstruction_loss(decoders, z, img, all_active, criterion)
+                z = _vit_cls(vit, img, layernorm, keep)
+                loss = _reconstruction_loss(decoders, z, img, active, criterion)
             running += loss.item()
 
             optimizer.zero_grad(set_to_none=True)

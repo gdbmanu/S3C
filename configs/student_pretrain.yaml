@@ -1,7 +1,8 @@
 # Pré-entraînement auto-encodeur du backbone (scripts/student_pretrain.py), 1re passe avant
 # train_teacher_student_autoencoder.py. Hérite de teacher_student_autoencoder.yaml (modèle from scratch,
 # décodeurs, données, dossier de sauvegarde). Seules les clés ci-dessous et lr, batch_size,
-# weight_decay, warmup_epochs, log_interval, val_batches, layernorm sont utilisées.
+# weight_decay, warmup_epochs, log_interval, val_batches, layernorm, drop_inactive sont utilisées.
+# Learning rate : warmup linéaire sur warmup_epochs puis cosinus jusqu'à 0.
 # Pas de backbone_lr_scale ici : le backbone (from scratch) apprend à lr, les décodeurs à alpha.
 # Écart-type du centre : std_max / zoom de teacher_student.yaml (0.5 / 1.5 = 0.333), fixe (pas de curriculum).
 defaults:
@@ -11,4 +12,4 @@ training:
   epochs: 60
   alpha: 1.0e-4              # learning rate des décodeurs CLS
   start_center: false        # (une seule vue, centre toujours tiré)
-  random_levels: false       # vue complète : les 4 niveaux sont reconstruits
+  random_levels: true        # niveau tiré au hasard ; avec drop_inactive (hérité, true) : un niveau par batch
