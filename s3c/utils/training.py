@@ -728,6 +728,61 @@ def sigreg(x, global_step, num_slices=256):
     return loss.mean()                          # scalaire
 
 
+class SubSIGReg(nn.Module):
+    """Multi-Subspace Gaussian Regularization (Sub-JEPA, Zhao et al. 2026, arXiv:2605.09241, §3.2-3.3).
+
+    Au lieu d'imposer une gaussienne isotrope à tout l'espace latent (SIGReg), on projette les
+    embeddings sur K sous-espaces de dimension d_s par des projections aléatoires figées
+    P_k (d_s x D, lignes orthonormées), et on applique le test d'Epps-Pulley dans chaque sous-espace :
+      z^(k) = P_k z,   z^(k,m) = <z^(k), u^(m)>,   loss = 1/(K M) somme_k somme_m T(k, m)   (éq. 7)
+    - P_k : chaque P_k est tirée indépendamment (matrice gaussienne -> QR -> transposée), comme dans
+      l'article ; les sous-espaces peuvent donc se recouvrir légèrement.
+      orthogonal_subspaces=True : une seule matrice orthogonale D x D découpée en K blocs, sous-espaces
+      orthogonaux entre eux (variante, nécessite K * d_s <= D).
+    - d_s : None -> round(D / K), comme dans l'article (768 / 12 = 64).
+    - u^(m) : M = num_slices directions unitaires de R^{d_s}, les mêmes pour tous les sous-espaces,
+      retirées à chaque pas (graine global_step), comme dans sigreg.
+    - T : même statistique d'Epps-Pulley que sigreg (t dans [-5, 5], 17 points, poids exp(-t²/2), x N).
+    Les projections sont un buffer : figées, sauvegardées dans le state_dict, suivent .to(device).
+    """
+    def __init__(self, emb_dim=768, n_subspaces=12, subspace_dim=None, num_slices=256,
+                 n_t_points=17, seed=0, orthogonal_subspaces=False):
+        super().__init__()
+        ds = subspace_dim or round(emb_dim / n_subspaces)
+        self.K, self.ds, self.num_slices = n_subspaces, ds, num_slices
+        g = torch.Generator().manual_seed(seed)
+        if orthogonal_subspaces:
+            if n_subspaces * ds > emb_dim:
+                raise ValueError(f"orthogonal_subspaces : K * d_s = {n_subspaces * ds} > D = {emb_dim}")
+            Q, _ = torch.linalg.qr(torch.randn(emb_dim, emb_dim, generator=g))
+            P = Q[:, :n_subspaces * ds].T.reshape(n_subspaces, ds, emb_dim)
+        else:
+            P = torch.stack([torch.linalg.qr(torch.randn(emb_dim, ds, generator=g))[0].T
+                             for _ in range(n_subspaces)])
+        self.register_buffer("P", P.contiguous())                         # (K, d_s, D), lignes orthonormées
+        t = torch.linspace(-5, 5, n_t_points)
+        self.register_buffer("t", t)
+        self.register_buffer("exp_f", torch.exp(-0.5 * t ** 2))          # FC de N(0,1) + fenêtre
+
+    def forward(self, x, global_step):
+        """x : (..., D) embeddings (toutes les dimensions sauf la dernière forment l'échantillon,
+        ex. (B, D) ou (N, B, D)) ; global_step : graine des directions. Retourne un scalaire."""
+        x = x.float().reshape(-1, x.shape[-1])
+        n = x.shape[0]
+        z = torch.einsum("nd,ksd->nks", x, self.P)                        # (n, K, d_s)  éq. 4
+
+        g = torch.Generator(device=x.device)
+        g.manual_seed(int(global_step))
+        u = torch.randn(self.ds, self.num_slices, generator=g, device=x.device)
+        u = u / u.norm(p=2, dim=0, keepdim=True)                         # M directions unitaires, partagées
+
+        x_t = (z @ u).unsqueeze(-1) * self.t                              # (n, K, M, T)  éq. 5
+        ecf = torch.exp(1j * x_t).mean(dim=0)                              # (K, M, T)
+        err = (ecf - self.exp_f).abs().square() * self.exp_f
+        T = torch.trapezoid(err, self.t, dim=-1) * n                       # (K, M)  éq. 6
+        return T.mean()                                                    # éq. 7
+
+
 def vicReg_seed(z):
     """
     z: Tenseur de taille [B, k, d]
