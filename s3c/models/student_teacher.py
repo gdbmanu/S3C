@@ -123,6 +123,21 @@ class StudentWithYPredictor(nn.Module):
 
         return x[:, 0], z_pred
 
+    def forward_cls(self, x, layernorm=True, keep=None):
+        """CLS de l'image seule (flux image des blocs, sans token y) : identique au z_img de forward,
+        qui ne dépend pas de y. Utilisé pour la vue cible quand le student sert aussi de cible (SSL)."""
+        B = x.shape[0]
+        x = self.patch_embed(x)
+        x = torch.cat([self.cls_token.expand(B, -1, -1), x], dim=1) + self.pos_embed
+        if keep is not None:
+            x = x.index_select(1, keep)
+        for blk in self.blocks:
+            x = x + blk.attn_x(blk.norm1_x(x))
+            x = x + blk.mlp_x(blk.norm2_x(x))
+        if layernorm:
+            x = self.norm(x)
+        return x[:, 0]
+
 
 def active_token_index(level, n_side=16, n_levels=4, device=None, transform="fovea"):
     """Indices (CLS = 0 inclus) des tokens des niveaux actifs.

@@ -120,8 +120,6 @@ def train_teacher_student_Xattn(
         save_dir="../checkpoints/checkpoints_teacher_student",
         run_name=None,            # None -> horodatage automatique
         resume_checkpoint=None,   # epoch et batch sont lus dans le checkpoint
-        sub_jepa=None,            # régularisation du CLS z1 (ex. SubSIGReg) ; None = comportement d'origine
-        sub_jepa_lambda=0.0,      # L1 = MSE(z1, z1 teacher) + sub_jepa_lambda * sub_jepa(z1)
     ):
     
     os.makedirs(save_dir, exist_ok=True)
@@ -214,10 +212,8 @@ def train_teacher_student_Xattn(
                    "train_loss_2": [], "val_loss_2": [],
                    "train_loss_3": [], "val_loss_3": []}
     print(f"LR courante : {scheduler.get_last_lr()}")
-    if sub_jepa is not None:
-        sub_jepa = sub_jepa.to(device)
-        history.setdefault("train_loss_4", [])    # loss_4 = sub_jepa(z1), non pondérée
-        history.setdefault("val_loss_4", [])
+    
+    print(f"LR courante : {scheduler.get_last_lr()}")
 
     criterion = nn.MSELoss()
     dino_teacher.eval()
@@ -230,7 +226,6 @@ def train_teacher_student_Xattn(
         running_loss_1 = 0.0
         running_loss_2 = 0.0
         running_loss_3 = 0.0
-        running_loss_4 = 0.0
 
         mult = (1 - 0.95**epoch) / (1 - 0.95**max(epochs - 1, 1))
         std = std_min + mult * (std_max - std_min)
@@ -282,11 +277,6 @@ def train_teacher_student_Xattn(
             loss_reg   = criterion(z1.float(), z1_target.detach().clone())
             running_loss_3 += loss_reg.item()
 
-            if sub_jepa is not None:                       # graine des directions : pas global
-                loss_sub = sub_jepa(z1, epoch * len(train_loader) + batch_idx)
-                running_loss_4 += loss_sub.item()
-                loss_reg = loss_reg + sub_jepa_lambda * loss_sub
-
             if ablation:
                 loss = loss_align + loss_reg
             else:
@@ -312,13 +302,11 @@ def train_teacher_student_Xattn(
                 running_loss_1 = 0.0
                 running_loss_2 = 0.0
                 running_loss_3 = 0.0
-                avg_loss_4 = running_loss_4 / log_interval
-                running_loss_4 = 0.0
                 pbar.set_postfix({"loss 1/2": f"{avg_loss_1:.4f} / {avg_loss_2:.4f} / {avg_loss_3:.4f}"})
 
                 dino_student_y.eval()
                 mlp.eval()
-                val_loss_1 = val_loss_2 = val_loss_3 = val_loss_4 = 0.0
+                val_loss_1 = val_loss_2 = val_loss_3 = 0.0
                 val_iter = iter(val_loader)
                 with torch.inference_mode():
                     for _ in range(val_batches):
@@ -331,18 +319,11 @@ def train_teacher_student_Xattn(
                         y_pred = mlp(z1, z2)
                         val_loss_2 += criterion(y_pred, y_target).item()
                         val_loss_3 += criterion(z1, z1_target).item()
-                        if sub_jepa is not None:
-                            val_loss_4 += sub_jepa(z1, 0).item()
 
                 val_loss_1 /= val_batches
                 val_loss_2 /= val_batches
                 val_loss_3 /= val_batches
                 print(f"Validation losses: {val_loss_1:.4f} / {val_loss_2:.4f} / {val_loss_3:.4f}")
-                if sub_jepa is not None:
-                    val_loss_4 /= val_batches
-                    print(f"Sub-JEPA (train / val) : {avg_loss_4:.4f} / {val_loss_4:.4f}")
-                    history["train_loss_4"].append(avg_loss_4)
-                    history["val_loss_4"].append(val_loss_4)
 
                 history["epoch"].append(epoch + 1)
                 history["batch"].append(batch_idx + 1)
@@ -357,7 +338,6 @@ def train_teacher_student_Xattn(
                     "epoch": epoch, "batch": batch_idx + 1,
                     "patch_only": patch_only,
                     "drop_inactive": drop_inactive,
-                    "sub_jepa_lambda": sub_jepa_lambda if sub_jepa is not None else None,
                     "student": dino_student_y.state_dict(),
                     "teacher": dino_teacher.state_dict(),
                     "mlp": mlp.state_dict(),
@@ -393,6 +373,241 @@ def train_teacher_student_Xattn(
 
 
 
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# SSL « LeJEPA » : un seul réseau (student), pas de teacher ni d'EMA, régularisation Sub-JEPA
+# ══════════════════════════════════════════════════════════════════════════
+def train_ssl_lejepa(
+        dino_model, mlp, sub_jepa, std_min, std_max,
+        data_kwargs=None,
+        start_center=True, layernorm=False, ablation=False,
+        patch_only=False,         # le token y ne lit que les patch tokens (pas le CLS)
+        drop_inactive=False,      # niveaux inactifs de la vue 1 retirés (tokens) au lieu d'être mis à zéro
+        sub_jepa_lambda=0.05,     # poids de la régularisation
+        stop_grad_target=False,   # ablation : z2' détaché dans la loss de prédiction
+        train_dir="", val_dir="",
+        batch_size=32, device="cuda", epochs=60,
+        lr=1e-4, weight_decay=1e-4, warmup_epochs=5,
+        backbone_lr_scale=1.0, head_lr_scale=1.0,
+        log_interval=100, val_batches=5,
+        save_dir="../checkpoints/checkpoints_teacher_student_SSL",
+        run_name=None,            # None -> horodatage automatique
+        resume_checkpoint=None,   # epoch et batch sont lus dans le checkpoint
+    ):
+    """Apprentissage de bout en bout à la LeJEPA / LeWM : un seul réseau, appelé student.
+      z1, z2 = student(vue 1, y)       (CLS de la vue 1, token y = prédiction de la vue 2)
+      z2'    = student.forward_cls(vue 2)   (CLS de la vue 2, complète)
+      loss_pred = MSE(z2, z2')                         (équivalent de L2 ; z2' non détaché par défaut)
+      loss_reg  = SubSIGReg({z2, z2'})                 (échantillon commun de 2B vecteurs)
+      loss_inv  = MSE(mlp(z1, z2'), y)                 (modèle inverse ; gradient par z1 et z2')
+      loss = loss_pred + sub_jepa_lambda * loss_reg + loss_inv      (ablation : sans loss_inv)
+    Les deux forwards partagent les poids : un seul backward sur la loss totale, les gradients des deux
+    chemins s'additionnent. C'est SubSIGReg, pas un stop-gradient, qui empêche l'effondrement.
+    Colonnes du log : loss_1 = prédiction, loss_2 = inverse, loss_3 = SubSIGReg (non pondérée).
+    Le checkpoint contient "student", "mlp" et, pour les outils qui lisent un ViT timm, "teacher" :
+    une copie exacte du backbone du student (pas de teacher entraîné ; "teacher_is_student_copy": True).
+    """
+    os.makedirs(save_dir, exist_ok=True)
+    run_name = run_name or datetime.now().strftime("%Y%m%d")
+    ckpt_path  = os.path.join(save_dir, f"{run_name}_checkpoint.pt")
+    optim_path = _optim_path(ckpt_path)
+    log_path   = os.path.join(save_dir, f"{run_name}_training_log.csv")
+
+    data_kwargs = data_kwargs or {}
+    val_data_kwargs = {**data_kwargs, "random_levels": False}
+
+    # drop_inactive : même logique que train_teacher_student_Xattn (un niveau par batch, vue 1 seulement)
+    n_levels = data_kwargs.get("n_levels", 4)
+    random_levels = data_kwargs.get("random_levels", False)
+    fixed_level = data_kwargs.get("fixed_level")
+    transform = data_kwargs.get("transform", "fovea")
+    if drop_inactive:
+        data_kwargs = {**data_kwargs, "random_levels": False, "fixed_level": None}
+
+    def batch_keep(img):
+        """Tokens gardés pour ce batch (None = tous) : niveau aléatoire, fixe, ou complet."""
+        if not drop_inactive:
+            return None
+        level = int(torch.randint(n_levels, (1,))) if random_levels else fixed_level
+        if level is None or level >= n_levels - 1:
+            return None
+        n_side = img.shape[-1] // student.patch_embed.patch_size[0]
+        return active_token_index(level, n_side, n_levels, device=img.device, transform=transform)
+
+    if torch.cuda.is_available():
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+
+    student = StudentWithYPredictor(deepcopy(dino_model), patch_only=patch_only).to(device)
+    mlp = mlp.to(device)
+    sub_jepa = sub_jepa.to(device)
+
+    # copie du backbone au format ViT timm, pour la clé "teacher" du checkpoint (non entraînée)
+    vit_copy = deepcopy(dino_model)
+    if not layernorm:
+        vit_copy.norm = nn.Identity()
+    for p in vit_copy.parameters():
+        p.requires_grad = False
+
+    backbone_params, head_params = split_backbone_head_params(student)
+    optimizer = torch.optim.AdamW(
+        [
+            {"params": backbone_params,  "lr": lr * backbone_lr_scale},
+            {"params": head_params,      "lr": lr * head_lr_scale},
+            {"params": mlp.parameters(), "lr": lr},
+        ],
+        weight_decay=weight_decay,
+    )
+    scheduler = LinearLR(optimizer, start_factor=0.1, total_iters=warmup_epochs)
+    try:
+        scaler = torch.amp.GradScaler("cuda")      # PyTorch >= 2.3
+    except AttributeError:
+        scaler = torch.cuda.amp.GradScaler()       # PyTorch plus ancien
+
+    # --- Chargement du checkpoint ---
+    resume_epoch, resume_batch = 0, 0
+    if resume_checkpoint is not None:
+        ckpt = torch.load(resume_checkpoint, map_location=device)
+        if ckpt.get("patch_only", False) != patch_only:
+            raise ValueError(f"Reprise incohérente : checkpoint patch_only={ckpt.get('patch_only', False)}, "
+                             f"config patch_only={patch_only}")
+        student.load_state_dict(ckpt["student"])
+        mlp.load_state_dict(ckpt["mlp"])
+        history = ckpt["history"]
+        resume_epoch, resume_batch = ckpt["epoch"], ckpt["batch"]
+        del ckpt
+        optim_file = _optim_path(resume_checkpoint)
+        opt = torch.load(optim_file, map_location=device) if os.path.exists(optim_file) else None
+        if opt is not None and (opt["epoch"], opt["batch"]) == (resume_epoch, resume_batch):
+            optimizer.load_state_dict(opt["optimizer"])
+            scheduler.load_state_dict(opt["scheduler"])
+            scaler.load_state_dict(opt["scaler"])
+        else:
+            print("État de l'optimiseur absent ou incohérent : optimiseur réinitialisé")
+            for _ in range(resume_epoch):
+                scheduler.step()
+        del opt
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        print(f"Reprise à l'epoch {resume_epoch + 1}, batch {resume_batch}")
+    else:
+        history = {"epoch": [], "batch": [],
+                   "train_loss_1": [], "val_loss_1": [],
+                   "train_loss_2": [], "val_loss_2": [],
+                   "train_loss_3": [], "val_loss_3": []}
+    print(f"LR courante : {scheduler.get_last_lr()}")
+
+    criterion = nn.MSELoss()
+
+    def losses(img1, img2, y_target, keep, step):
+        """(loss_pred, loss_inv, loss_reg), en float32."""
+        z1, z2 = student(img1, y_target, layernorm=layernorm, keep=keep)
+        z2p = student.forward_cls(img2, layernorm=layernorm)
+        z1, z2, z2p = z1.float(), z2.float(), z2p.float()
+        loss_pred = criterion(z2, z2p.detach() if stop_grad_target else z2p)
+        loss_reg = sub_jepa(torch.stack([z2, z2p]), step)
+        loss_inv = criterion(mlp(z1, z2p).float(), y_target)
+        return loss_pred, loss_inv, loss_reg
+
+    for epoch in range(resume_epoch, epochs):
+        if torch.cuda.is_available():
+            torch.cuda.reset_peak_memory_stats()
+        student.train()
+        mlp.train()
+        running = [0.0, 0.0, 0.0]
+
+        mult = (1 - 0.95**epoch) / (1 - 0.95**max(epochs - 1, 1))
+        std = std_min + mult * (std_max - std_min)
+
+        train_loader = make_pair_dataloader(train_dir, std, start_center=start_center, batch_size=batch_size, **data_kwargs)
+        val_loader = make_pair_dataloader(val_dir, std, start_center=start_center, batch_size=batch_size, **val_data_kwargs)
+
+        pbar = tqdm(train_loader, desc=f"Epoch {epoch+1}/{epochs}")
+        for batch_idx, (img1, img2, y_target) in enumerate(pbar):
+            if epoch == resume_epoch and batch_idx < resume_batch:
+                if batch_idx % 1000 == 0:
+                    print(f"  Skip batch {batch_idx}/{resume_batch}...")
+                continue
+
+            img1, img2, y_target = img1.to(device), img2.to(device), y_target.to(device)
+            step = epoch * len(train_loader) + batch_idx          # graine des directions de SubSIGReg
+
+            with torch.autocast("cuda", dtype=torch.float16):
+                loss_pred, loss_inv, loss_reg = losses(img1, img2, y_target, batch_keep(img1), step)
+            loss = loss_pred + sub_jepa_lambda * loss_reg
+            if not ablation:
+                loss = loss + loss_inv
+            for i, l in enumerate((loss_pred, loss_inv, loss_reg)):
+                running[i] += l.item()
+
+            optimizer.zero_grad(set_to_none=True)
+            scaler.scale(loss).backward()          # un seul backward : gradients des deux forwards sommés
+            scaler.step(optimizer)
+            scaler.update()
+            del img1, img2, y_target, loss, loss_pred, loss_inv, loss_reg
+
+            if (batch_idx + 1) % log_interval == 0:
+                avg = [r / log_interval for r in running]
+                running = [0.0, 0.0, 0.0]
+                pbar.set_postfix({"pred/inv/reg": " / ".join(f"{a:.4f}" for a in avg)})
+
+                student.eval()
+                mlp.eval()
+                val = [0.0, 0.0, 0.0]
+                val_iter = iter(val_loader)
+                with torch.inference_mode():
+                    for _ in range(val_batches):
+                        img1, img2, y_target = next(val_iter)
+                        img1, img2, y_target = img1.to(device), img2.to(device), y_target.to(device)
+                        for i, l in enumerate(losses(img1, img2, y_target, None, 0)):
+                            val[i] += l.item() / val_batches
+                print(f"Train (pred/inv/reg) : {avg[0]:.4f} / {avg[1]:.4f} / {avg[2]:.4f} | "
+                      f"val : {val[0]:.4f} / {val[1]:.4f} / {val[2]:.4f}")
+
+                history["epoch"].append(epoch + 1)
+                history["batch"].append(batch_idx + 1)
+                for i in range(3):
+                    history[f"train_loss_{i+1}"].append(avg[i])
+                    history[f"val_loss_{i+1}"].append(val[i])
+
+                update_ema_student_teacher(student, vit_copy, momentum=0.0)    # copie exacte
+                _atomic_save({
+                    "epoch": epoch, "batch": batch_idx + 1,
+                    "ssl": "lejepa",
+                    "patch_only": patch_only,
+                    "drop_inactive": drop_inactive,
+                    "sub_jepa_lambda": sub_jepa_lambda,
+                    "stop_grad_target": stop_grad_target,
+                    "student": student.state_dict(),
+                    "teacher": vit_copy.state_dict(),
+                    "teacher_is_student_copy": True,
+                    "mlp": mlp.state_dict(),
+                    "history": history,
+                }, ckpt_path)
+                _atomic_save({
+                    "epoch": epoch, "batch": batch_idx + 1,
+                    "optimizer": optimizer.state_dict(),
+                    "scheduler": scheduler.state_dict(),
+                    "scaler": scaler.state_dict(),
+                }, optim_path)
+                pd.DataFrame(history).to_csv(log_path, index=False)
+
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                student.train()
+                mlp.train()
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            print("Peak MB:", torch.cuda.max_memory_allocated() / 1024**2)
+        scheduler.step()
+
+    if os.path.exists(optim_path):
+        os.remove(optim_path)
+        print(f"Fichier optimiseur supprimé : {optim_path}")
+    print(f"✅ Entraînement terminé.")
+    return student, mlp, history
 
 
 # ══════════════════════════════════════════════════════════════════════════

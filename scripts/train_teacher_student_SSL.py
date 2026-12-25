@@ -1,10 +1,12 @@
-"""Teacher-student SSL from scratch, avec régularisation Sub-JEPA du CLS (SubSIGReg).
+"""SSL from scratch à la LeJEPA / LeWM, avec régularisation Sub-JEPA (SubSIGReg).
 
-Même pipeline que train_teacher_student.py (EMA, L2 forward, L3 inverse, random_levels, drop_inactive) ;
-seul le L1 change :  L1 = MSE(z1, z1 teacher) + sub_jepa_lambda * SubSIGReg(z1)
-(K = sub_jepa_subspaces projections orthogonales figées 768 -> 768 / K, Epps-Pulley dans chacune).
-Colonnes du log : loss_1 = L2 (alignement), loss_2 = L3 (shift), loss_3 = MSE(z1, z1 teacher),
-loss_4 = SubSIGReg(z1) non pondérée.
+Un seul réseau, appelé student (pas de teacher, pas d'EMA) :
+  z1, z2 = student(vue 1, y) ; z2' = CLS du student sur la vue 2 (complète)
+  loss = MSE(z2, z2') + sub_jepa_lambda * SubSIGReg({z2, z2'}) + MSE(mlp(z1, z2'), y)
+Pas de stop-gradient (sauf training.stop_grad_target=true, ablation) : c'est SubSIGReg qui empêche
+l'effondrement. random_levels / drop_inactive s'appliquent à la vue 1, comme dans le teacher-student.
+Colonnes du log : loss_1 = prédiction, loss_2 = inverse, loss_3 = SubSIGReg (non pondérée).
+Voir s3c.utils.training.train_ssl_lejepa.
 
 Exemple (depuis S3C/scripts/) :
   nice python train_teacher_student_SSL.py --config ../configs/teacher_student_SSL.yaml
@@ -31,7 +33,7 @@ def main():
     import timm
     from s3c.models.foveated_vit import build_foveated_pos_embed, build_flat_pos_embed  
     from s3c.models.heads import ShiftPredictor
-    from s3c.utils.training import train_teacher_student_Xattn, SubSIGReg
+    from s3c.utils.training import train_ssl_lejepa, SubSIGReg
 
     m, d, t = cfg["model"], cfg["data"], cfg["training"]
     transform = m["transform"]
@@ -89,9 +91,12 @@ def main():
     )
 
     # ── entraînement ─────────────────────────────────────────────────────
-    trained = train_teacher_student_Xattn(
+    trained = train_ssl_lejepa(
         dino_model        = base_model,
-        mlp               = mlp,        
+        mlp               = mlp,
+        sub_jepa          = sub_jepa,
+        sub_jepa_lambda   = float(t["sub_jepa_lambda"]),
+        stop_grad_target  = t.get("stop_grad_target", False),        
         std_min           = float(t["std_min"]) / t["zoom"],
         std_max           = float(t["std_max"]) / t["zoom"],
         data_kwargs       = data_kwargs,
@@ -112,12 +117,9 @@ def main():
         head_lr_scale     = float(t["head_lr_scale"]),
         log_interval      = t["log_interval"],
         val_batches       = t["val_batches"],
-        ema_momentum      = float(t["ema_momentum"]),
         save_dir          = str(save_dir),
         run_name          = run_name,
         resume_checkpoint = t["resume_checkpoint"],
-        sub_jepa          = sub_jepa,
-        sub_jepa_lambda   = float(t["sub_jepa_lambda"]),
     )
 
 
