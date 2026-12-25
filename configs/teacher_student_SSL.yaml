@@ -1,0 +1,18 @@
+# Teacher-student SSL from scratch (scripts/train_teacher_student_SSL.py).
+# Hérite de teacher_student.yaml (EMA, random_levels, drop_inactive, patch_only, données, curriculum...).
+# L1 = MSE(z1, z1 teacher) + sub_jepa_lambda * SubSIGReg(z1)   (Sub-JEPA, arXiv:2605.09241)
+defaults:
+  - teacher_student
+
+model:
+  pretrained: false          # from scratch
+
+training:
+  epochs: 60
+  backbone_lr_scale: 1.0     # tous les learning rates à lr = 1e-4 (backbone, branche forward, inverse)
+  head_lr_scale: 1.0
+  ema_momentum: 0.996        # from scratch : teacher EMA qui suit le student (0.9999 = quasi figé), comme l'AE
+  sub_jepa_lambda: 0.05      # poids de la régularisation (lambda de LeJEPA)
+  sub_jepa_subspaces: 12     # K sous-espaces de dimension 768 / 12 = 64
+  sub_jepa_slices: 256       # M directions 1D par sous-espace (partagées entre sous-espaces)
+  save_dir: ../checkpoints/checkpoints_teacher_student_SSL

@@ -120,6 +120,8 @@ def train_teacher_student_Xattn(
         save_dir="../checkpoints/checkpoints_teacher_student",
         run_name=None,            # None -> horodatage automatique
         resume_checkpoint=None,   # epoch et batch sont lus dans le checkpoint
+        sub_jepa=None,            # régularisation du CLS z1 (ex. SubSIGReg) ; None = comportement d'origine
+        sub_jepa_lambda=0.0,      # L1 = MSE(z1, z1 teacher) + sub_jepa_lambda * sub_jepa(z1)
     ):
     
     os.makedirs(save_dir, exist_ok=True)
@@ -212,8 +214,10 @@ def train_teacher_student_Xattn(
                    "train_loss_2": [], "val_loss_2": [],
                    "train_loss_3": [], "val_loss_3": []}
     print(f"LR courante : {scheduler.get_last_lr()}")
-    
-    print(f"LR courante : {scheduler.get_last_lr()}")
+    if sub_jepa is not None:
+        sub_jepa = sub_jepa.to(device)
+        history.setdefault("train_loss_4", [])    # loss_4 = sub_jepa(z1), non pondérée
+        history.setdefault("val_loss_4", [])
 
     criterion = nn.MSELoss()
     dino_teacher.eval()
@@ -226,6 +230,7 @@ def train_teacher_student_Xattn(
         running_loss_1 = 0.0
         running_loss_2 = 0.0
         running_loss_3 = 0.0
+        running_loss_4 = 0.0
 
         mult = (1 - 0.95**epoch) / (1 - 0.95**max(epochs - 1, 1))
         std = std_min + mult * (std_max - std_min)
@@ -277,6 +282,11 @@ def train_teacher_student_Xattn(
             loss_reg   = criterion(z1.float(), z1_target.detach().clone())
             running_loss_3 += loss_reg.item()
 
+            if sub_jepa is not None:                       # graine des directions : pas global
+                loss_sub = sub_jepa(z1, epoch * len(train_loader) + batch_idx)
+                running_loss_4 += loss_sub.item()
+                loss_reg = loss_reg + sub_jepa_lambda * loss_sub
+
             if ablation:
                 loss = loss_align + loss_reg
             else:
@@ -302,11 +312,13 @@ def train_teacher_student_Xattn(
                 running_loss_1 = 0.0
                 running_loss_2 = 0.0
                 running_loss_3 = 0.0
+                avg_loss_4 = running_loss_4 / log_interval
+                running_loss_4 = 0.0
                 pbar.set_postfix({"loss 1/2": f"{avg_loss_1:.4f} / {avg_loss_2:.4f} / {avg_loss_3:.4f}"})
 
                 dino_student_y.eval()
                 mlp.eval()
-                val_loss_1 = val_loss_2 = val_loss_3 = 0.0
+                val_loss_1 = val_loss_2 = val_loss_3 = val_loss_4 = 0.0
                 val_iter = iter(val_loader)
                 with torch.inference_mode():
                     for _ in range(val_batches):
@@ -319,11 +331,18 @@ def train_teacher_student_Xattn(
                         y_pred = mlp(z1, z2)
                         val_loss_2 += criterion(y_pred, y_target).item()
                         val_loss_3 += criterion(z1, z1_target).item()
+                        if sub_jepa is not None:
+                            val_loss_4 += sub_jepa(z1, 0).item()
 
                 val_loss_1 /= val_batches
                 val_loss_2 /= val_batches
                 val_loss_3 /= val_batches
                 print(f"Validation losses: {val_loss_1:.4f} / {val_loss_2:.4f} / {val_loss_3:.4f}")
+                if sub_jepa is not None:
+                    val_loss_4 /= val_batches
+                    print(f"Sub-JEPA (train / val) : {avg_loss_4:.4f} / {val_loss_4:.4f}")
+                    history["train_loss_4"].append(avg_loss_4)
+                    history["val_loss_4"].append(val_loss_4)
 
                 history["epoch"].append(epoch + 1)
                 history["batch"].append(batch_idx + 1)
@@ -338,6 +357,7 @@ def train_teacher_student_Xattn(
                     "epoch": epoch, "batch": batch_idx + 1,
                     "patch_only": patch_only,
                     "drop_inactive": drop_inactive,
+                    "sub_jepa_lambda": sub_jepa_lambda if sub_jepa is not None else None,
                     "student": dino_student_y.state_dict(),
                     "teacher": dino_teacher.state_dict(),
                     "mlp": mlp.state_dict(),
