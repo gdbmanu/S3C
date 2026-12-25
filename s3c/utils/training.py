@@ -686,6 +686,88 @@ def train_ts_autoencoder(
 
 
 
+# ══════════════════════════════════════════════════════════════════════════
+# Régularisations SSL (restaurées depuis de2725c^, utilisées par les scripts *_semi_z_*)
+# ══════════════════════════════════════════════════════════════════════════
+def sigreg(x, global_step, num_slices=256):
+    """
+    SIGReg — version single-GPU (LeJEPA officiel simplifié).
+    
+    x           : (N, D) embeddings float32
+    global_step : entier — seed pour synchroniser les projections
+                  entre context et target (même A pour les deux)
+    num_slices  : nombre de directions de projection (256 dans le papier)
+    """
+    N, D = x.shape
+
+    # ── 1. Directions de projection ───────────────────────────────────
+    # Seed fixé par global_step : même A si on appelle sigreg(x_c) 
+    # puis sigreg(x_t) au même step — cohérence entre les deux appels
+    g = torch.Generator(device=x.device)
+    g.manual_seed(global_step)
+    A = torch.randn(D, num_slices, generator=g, device=x.device,
+                    dtype=x.dtype)
+    A /= A.norm(p=2, dim=0)                    # colonnes unitaires
+
+    # ── 2. Points d'intégration et cible théorique ────────────────────
+    t      = torch.linspace(-5, 5, 17, device=x.device, dtype=x.dtype)
+    exp_f  = torch.exp(-0.5 * t ** 2)          # CF de N(0,1) + fenêtre gaussienne
+
+    # ── 3. Fonction caractéristique empirique ─────────────────────────
+    # x @ A  : (N, num_slices)      — projections scalaires
+    # .unsqueeze(2) * t : (N, num_slices, 17)  — produits t·projection
+    x_t = (x @ A).unsqueeze(2) * t             # (N, num_slices, 17)
+    ecf = torch.exp(1j * x_t).mean(dim=0)      # (num_slices, 17) — moyenne batch
+
+    # ── 4. Écart pondéré à la cible ───────────────────────────────────
+    err = (ecf - exp_f).abs().square() * exp_f  # (num_slices, 17)
+
+    # ── 5. Intégration par trapèzes, normalisée par N ─────────────────
+    loss = torch.trapezoid(err, t, dim=1) * N   # (num_slices,)
+
+    return loss.mean()                          # scalaire
+
+
+def vicReg_seed(z):
+    """
+    z: Tenseur de taille [B, k, d]
+        B = Taille du batch
+        k = Les k vecteurs latents (z1, z2, z3,...), dont o,n renforce la "diversité"
+        d = Dimension de chaque vecteur latent
+    """
+    B, k, d = z.shape 
+    
+    # 1. CENTRAGE de chaque vecteur z_i sur sa dimension d
+    # On centre par rapport à la moyenne des features pour stabiliser le calcul
+    z_centered = z - z.mean(dim=-1, keepdim=True)
+    
+    # 2. CALCUL DE LA MATRICE DE COVARIANCE (B, k, k)
+    # On fait le produit matriciel entre les aspects pour chaque élément du batch
+    # (B, k, d) x (B, d, k) -> (B, k, k)
+    # Chaque matrice 3x3 représente les corrélations entre z1, z2 et z3 pour une scène donnée.
+    cov_matrices = torch.bmm(z_centered, z_centered.transpose(1, 2)) / (d - 1)
+    
+    # 3. PERTE DE COVARIANCE (Hors-diagonale -> 0)
+    # On crée un masque pour extraire uniquement les éléments hors-diagonale
+    mask = ~torch.eye(k, dtype=torch.bool, device=z.device) # Matrice kxk avec False sur la diagonale
+    mask_batch = mask.unsqueeze(0).expand(B, -1, -1)        # Étendu à la taille du batch (B, k, k)
+    
+    # On isole les éléments hors-diagonale, on les élève au carré, et on fait la moyenne
+    off_diag_elements = cov_matrices[mask_batch]
+    loss_cov = torch.mean(off_diag_elements ** 2)
+    
+    # 4. PERTE DE VARIANCE (Diagonale -> gamma)
+    # Pour éviter l'effondrement (z1=z2=z3=0), on force la variance de chaque z_i à être >= gamma
+    # On calcule l'écart-type de chaque vecteur z_i (taille [B, k])
+    std = torch.sqrt(z.var(dim=-1) + 1e-4)
+    loss_var = torch.mean(torch.clamp(1 - std, min=0.0))
+    
+    # Perte totale combinée
+    total_loss = loss_cov + loss_var
+    
+    return total_loss
+
+
 def _vit_cls(vit, x, layernorm=False, keep=None):
     """CLS de sortie d'un ViT timm ; layernorm=False : sans la norme finale, comme le z1 du student.
     keep : tokens gardés après le pos embed (drop_inactive), None = tous."""
