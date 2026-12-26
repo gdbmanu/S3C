@@ -10,7 +10,7 @@ from itertools import islice
 
 import pandas as pd
 
-from s3c.models.student_teacher import (StudentWithYPredictor, update_ema_student_teacher,
+from s3c.models.student_teacher import (StudentWithYPredictor, update_ema_student_teacher, copy_student_to_vit,
                                        active_token_index, vit_forward_tokens)
 from s3c.data.datasets import make_pair_dataloader, make_dataloader, FoveatedSingleDataset
 from torch.utils.data import DataLoader
@@ -447,6 +447,7 @@ def train_ssl_lejepa(
     vit_copy = deepcopy(dino_model)
     if not layernorm:
         vit_copy.norm = nn.Identity()
+    vit_copy = vit_copy.to(device)                 # même device que le student pour la copie
     for p in vit_copy.parameters():
         p.requires_grad = False
 
@@ -571,7 +572,7 @@ def train_ssl_lejepa(
                     history[f"train_loss_{i+1}"].append(avg[i])
                     history[f"val_loss_{i+1}"].append(val[i])
 
-                update_ema_student_teacher(student, vit_copy, momentum=0.0)    # copie exacte
+                copy_student_to_vit(student, vit_copy)    # copie exacte du backbone, pour la clé "teacher"
                 _atomic_save({
                     "epoch": epoch, "batch": batch_idx + 1,
                     "ssl": "lejepa",

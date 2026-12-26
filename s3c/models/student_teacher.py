@@ -176,6 +176,22 @@ def vit_forward_tokens(vit, x, keep=None):
 
 
 @torch.no_grad()
+def copy_student_to_vit(student, vit):
+    """Copie exacte des poids du flux image d'un StudentWithYPredictor dans un ViT timm
+    (attn_x -> attn, mlp_x -> mlp, norm1_x -> norm1, norm2_x -> norm2, + patch_embed, cls_token,
+    pos_embed, norm). Si vit.norm est nn.Identity (layernorm=False), la norme finale n'est pas copiée."""
+    pairs = [(student.patch_embed, vit.patch_embed), (student.norm, vit.norm)]
+    for blk_s, blk_t in zip(student.blocks, vit.blocks):
+        pairs += [(blk_s.attn_x, blk_t.attn), (blk_s.mlp_x, blk_t.mlp),
+                  (blk_s.norm1_x, blk_t.norm1), (blk_s.norm2_x, blk_t.norm2)]
+    for m_s, m_t in pairs:
+        for p_s, p_t in zip(m_s.parameters(), m_t.parameters()):
+            p_t.copy_(p_s)
+    vit.cls_token.copy_(student.cls_token)
+    vit.pos_embed.copy_(student.pos_embed)
+
+
+@torch.no_grad()
 def update_ema_student_teacher(student, teacher, momentum=0.999):
 
     # --- patch embedding ---
