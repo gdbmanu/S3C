@@ -16,4 +16,5 @@ training:
   sub_jepa_subspaces: 12     # K sous-espaces de dimension 768 / 12 = 64
   sub_jepa_slices: 256       # M directions 1D (partagées entre sous-espaces)
   stop_grad_target: false    # true = z2' détaché dans MSE(z2, z2') (ablation)
+  grad_checkpoint: true      # gradient checkpointing des blocs : activations ~14 Go -> ~1-2 Go, ~30 % de calcul en plus
   save_dir: ../checkpoints/checkpoints_teacher_student_SSL

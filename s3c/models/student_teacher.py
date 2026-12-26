@@ -1,5 +1,6 @@
 import torch
 import torch.nn as nn
+from torch.utils.checkpoint import checkpoint
 
 from copy import deepcopy
 
@@ -62,6 +63,12 @@ class ViTBlockWithYFull(nn.Module):
         return x, y
 
 
+def _image_stream(blk, x):
+    """Flux image d'un ViTBlockWithYFull (sans le token y)."""
+    x = x + blk.attn_x(blk.norm1_x(x))
+    return x + blk.mlp_x(blk.norm2_x(x))
+
+
 class StudentWithYPredictor(nn.Module):
     def __init__(self, vit, patch_only=False):
         """patch_only : dans chaque bloc, le token y ne lit que les patch tokens (pas le CLS).
@@ -81,6 +88,13 @@ class StudentWithYPredictor(nn.Module):
 
         # norme spécifique pour le token Y
         self.norm_y = nn.LayerNorm(vit.embed_dim)
+
+        # gradient checkpointing des blocs (False par défaut) : en entraînement, seules les entrées des
+        # blocs sont gardées pour le backward, le reste est recalculé (moins de mémoire, ~30 % de calcul en plus)
+        self.grad_checkpointing = False
+
+    def _ckpt(self):
+        return self.grad_checkpointing and self.training and torch.is_grad_enabled()
 
     def forward(self, x, y, layernorm=True, keep=None):
         """
@@ -113,7 +127,10 @@ class StudentWithYPredictor(nn.Module):
         y = self.y_proj(y)                      # (B, K, D)
 
         for blk in self.blocks:
-            x, y = blk(x, y)
+            if self._ckpt():
+                x, y = checkpoint(blk, x, y, use_reentrant=False)
+            else:
+                x, y = blk(x, y)
 
         if layernorm:
             x = self.norm(x)
@@ -132,8 +149,10 @@ class StudentWithYPredictor(nn.Module):
         if keep is not None:
             x = x.index_select(1, keep)
         for blk in self.blocks:
-            x = x + blk.attn_x(blk.norm1_x(x))
-            x = x + blk.mlp_x(blk.norm2_x(x))
+            if self._ckpt():
+                x = checkpoint(_image_stream, blk, x, use_reentrant=False)
+            else:
+                x = _image_stream(blk, x)
         if layernorm:
             x = self.norm(x)
         return x[:, 0]

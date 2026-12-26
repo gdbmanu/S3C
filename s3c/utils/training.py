@@ -386,6 +386,7 @@ def train_ssl_lejepa(
         drop_inactive=False,      # niveaux inactifs de la vue 1 retirés (tokens) au lieu d'être mis à zéro
         sub_jepa_lambda=0.05,     # poids de la régularisation
         stop_grad_target=False,   # ablation : z2' détaché dans la loss de prédiction
+        grad_checkpoint=False,    # gradient checkpointing des blocs du student (mémoire GPU)
         train_dir="", val_dir="",
         batch_size=32, device="cuda", epochs=60,
         lr=1e-4, weight_decay=1e-4, warmup_epochs=5,
@@ -440,6 +441,7 @@ def train_ssl_lejepa(
         torch.backends.cudnn.allow_tf32 = True
 
     student = StudentWithYPredictor(deepcopy(dino_model), patch_only=patch_only).to(device)
+    student.grad_checkpointing = grad_checkpoint
     mlp = mlp.to(device)
     sub_jepa = sub_jepa.to(device)
 
