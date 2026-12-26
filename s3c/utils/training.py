@@ -447,7 +447,7 @@ def train_ssl_lejepa(
     vit_copy = deepcopy(dino_model)
     if not layernorm:
         vit_copy.norm = nn.Identity()
-    vit_copy = vit_copy.to(device)                 # même device que le student pour la copie
+    # reste sur CPU (pas de mémoire GPU) : copy_student_to_vit copie GPU -> CPU avec copy_
     for p in vit_copy.parameters():
         p.requires_grad = False
 
