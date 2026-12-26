@@ -9,7 +9,9 @@ model:
   pretrained: false          # from scratch
 
 training:
-  epochs: 60
+  epochs: 60                 # warmup puis cosinus calé sur ce total : le fixer au budget réel et aller au bout
+  warmup_epochs: 10          # warmup linéaire de lr * warmup_start_factor (1e-6) à lr (1e-4)
+  warmup_start_factor: 0.01
   backbone_lr_scale: 1.0     # tous les learning rates à lr = 1e-4 (backbone, branche forward, inverse)
   head_lr_scale: 1.0
   sub_jepa_lambda: 0.05      # poids de la régularisation (lambda de LeJEPA)

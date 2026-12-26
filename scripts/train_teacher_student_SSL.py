@@ -5,6 +5,7 @@ Un seul réseau, appelé student (pas de teacher, pas d'EMA) :
   loss = MSE(z2, z2') + sub_jepa_lambda * SubSIGReg({z2, z2'}) + MSE(mlp(z1, z2'), y)
 Pas de stop-gradient (sauf training.stop_grad_target=true, ablation) : c'est SubSIGReg qui empêche
 l'effondrement. random_levels / drop_inactive s'appliquent à la vue 1, comme dans le teacher-student.
+Learning rate : warmup linéaire puis cosinus jusqu'à 0 à la dernière époque (training.epochs).
 Colonnes du log : loss_1 = prédiction, loss_2 = inverse, loss_3 = SubSIGReg (non pondérée).
 Voir s3c.utils.training.train_ssl_lejepa.
 
@@ -114,6 +115,7 @@ def main():
         lr                = float(t["lr"]),
         weight_decay      = float(t["weight_decay"]),
         warmup_epochs     = t["warmup_epochs"],
+        warmup_start_factor = float(t.get("warmup_start_factor", 0.1)),
         backbone_lr_scale = float(t["backbone_lr_scale"]),
         head_lr_scale     = float(t["head_lr_scale"]),
         log_interval      = t["log_interval"],

@@ -390,6 +390,7 @@ def train_ssl_lejepa(
         train_dir="", val_dir="",
         batch_size=32, device="cuda", epochs=60,
         lr=1e-4, weight_decay=1e-4, warmup_epochs=5,
+        warmup_start_factor=0.1,  # lr de départ du warmup = lr * warmup_start_factor
         backbone_lr_scale=1.0, head_lr_scale=1.0,
         log_interval=100, val_batches=5,
         save_dir="../checkpoints/checkpoints_teacher_student_SSL",
@@ -405,6 +406,7 @@ def train_ssl_lejepa(
       loss = loss_pred + sub_jepa_lambda * loss_reg + loss_inv      (ablation : sans loss_inv)
     Les deux forwards partagent les poids : un seul backward sur la loss totale, les gradients des deux
     chemins s'additionnent. C'est SubSIGReg, pas un stop-gradient, qui empêche l'effondrement.
+    Learning rate : warmup linéaire (warmup_epochs, depuis lr * warmup_start_factor) puis cosinus jusqu'à 0 à la dernière époque.
     Colonnes du log : loss_1 = prédiction, loss_2 = inverse, loss_3 = SubSIGReg (non pondérée).
     Le checkpoint contient "student", "mlp" et, pour les outils qui lisent un ViT timm, "teacher" :
     une copie exacte du backbone du student (pas de teacher entraîné ; "teacher_is_student_copy": True).
@@ -462,7 +464,13 @@ def train_ssl_lejepa(
         ],
         weight_decay=weight_decay,
     )
-    scheduler = LinearLR(optimizer, start_factor=0.1, total_iters=warmup_epochs)
+    # warmup linéaire puis cosinus jusqu'à 0 à la dernière époque (pratique SSL : DINO, I-JEPA, LeJEPA)
+    scheduler = SequentialLR(
+        optimizer,
+        schedulers=[LinearLR(optimizer, start_factor=warmup_start_factor, total_iters=max(warmup_epochs, 1)),
+                    CosineAnnealingLR(optimizer, T_max=max(epochs - warmup_epochs, 1))],
+        milestones=[max(warmup_epochs, 1)],
+    )
     try:
         scaler = torch.amp.GradScaler("cuda")      # PyTorch >= 2.3
     except AttributeError:
