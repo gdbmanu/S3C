@@ -1,9 +1,8 @@
-"""« Auto-encodeur » sans teacher : un seul réseau (student), tous les gradients passent par lui.
+"""Teacher-student « auto-encodeur » : teacher EMA du student, initialisé au backbone pré-entraîné.
 
-  z1, z2 = student(vue 1, y)   (vue 1 avec random_levels) ; z2' = CLS du student sur la vue 2 (complète)
-  L1 = somme sur les niveaux actifs de la vue 1 de MSE(CLS_decoder_q(z1), imagette q)   (reconstruction)
+  z1, z2 = student(vue 1, y)   (vue 1 avec random_levels) ; z1', z2' = CLS du teacher sur les vues 1 et 2
+  L1 = MSE(z1, z1') + somme sur les niveaux actifs de la vue 1 de MSE(CLS_decoder_q(z1), imagette q)
   L2 = MSE(z2, z2')  (forward) ;  L3 = MSE(mlp(z1, z2'), y)  (inverse) ;  loss = L1 + L2 + L3
-  z2' sans gradient par défaut (training.stop_grad_target: true) : cible fixe, vue 2 sans backward.
 Curriculum sur sigma et start_center comme dans le teacher-student. Voir train_ts_autoencoder.
 
 model.pretrained_backbone : checkpoint de student_pretrain.py (backbone + décodeurs) ; le backbone apprend à
@@ -114,7 +113,7 @@ def main():
         patch_only        = m.get("patch_only", False),
         drop_inactive     = t.get("drop_inactive", False),
         grad_checkpoint   = t.get("grad_checkpoint", False),
-        stop_grad_target  = t.get("stop_grad_target", True),
+        ema_momentum      = float(t["ema_momentum"]),
         std_warn_drop     = float(t.get("std_warn_drop", 0.6)),
         train_dir         = d["train_dir"],
         val_dir           = d["val_dir"],

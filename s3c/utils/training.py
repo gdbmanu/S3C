@@ -665,7 +665,7 @@ def train_ts_autoencoder(
         patch_only=False,         # le token y ne lit que les patch tokens (pas le CLS)
         drop_inactive=False,      # niveaux inactifs de la vue 1 retirés (tokens) au lieu d'être mis à zéro
         grad_checkpoint=False,    # gradient checkpointing des blocs du student (mémoire GPU)
-        stop_grad_target=True,    # z2' calculé sans gradient (cible fixe pour L2 et L3)
+        ema_momentum=0.996,       # teacher = EMA du student (initialisé au backbone pré-entraîné)
         std_warn_drop=0.6,        # avertissement si l'écart-type des CLS baisse de plus de 60 % vs la référence
         train_dir="", val_dir="",
         batch_size=32, device="cuda", epochs=10,
@@ -678,27 +678,22 @@ def train_ts_autoencoder(
         run_name=None,            # None -> horodatage automatique
         resume_checkpoint=None,   # epoch et batch sont lus dans le checkpoint
     ):
-    """Auto-encodeur sans teacher : un seul réseau (student), tous les gradients passent par lui,
-    comme dans train_ssl_lejepa.
-      z1, z2 = student(vue 1, y)             (CLS de la vue 1, token y = prédiction de la vue 2)
-      z2'    = student.forward_cls(vue 2)    (CLS de la vue 2, complète)
-      L1 = somme sur les niveaux actifs de la vue 1 de MSE(decoders[q](z1), imagette q)   (reconstruction)
-      L2 = MSE(z2, z2')                      (forward)
-      L3 = MSE(mlp(z1, z2'), y)              (modèle inverse)
-    stop_grad_target=True (défaut) : z2' est calculé sans gradient, comme une cible ; L2 et L3 ne
-    modifient l'encodeur que par la vue 1, ce qui évite que L2 pousse à rétrécir les CLS (les décodeurs,
-    qui commencent par un LayerNorm, n'en voient pas l'échelle). Pas d'activations gardées pour la vue 2.
-    stop_grad_target=False : z2' reçoit aussi le gradient de L2 et L3.
-    loss = L1 + L2 + L3 (ablation : L1 + L2). La reconstruction (L1) ancre le CLS.
-    random_levels / drop_inactive : vue 1 seulement.
-    Mosaïque fovéale uniquement (4 imagettes 64 x 64). Learning rate : warmup puis cosinus.
-    Colonnes du log : loss_1 = L2 (alignement), loss_2 = L3 (shift), loss_3 = L1 (reconstruction),
-    std_z1 / std_z2p = écart-type des CLS z1 et z2' (moyenne sur les 768 dimensions de l'écart-type sur le
-    batch). Sonde d'effondrement : référence = première valeur loggée (validation) ; avertissement si
-    l'une des deux tombe sous (1 - std_warn_drop) x la référence.
-    freeze_decoders=True : les décodeurs (pré-entraînés) restent fixes, L1 sert d'ancrage ; alpha est ignoré.
-    Le checkpoint contient "student", "mlp", "decoders" et, pour les outils qui lisent un ViT timm,
-    "teacher" : une copie exacte du backbone du student ("teacher_is_student_copy": True).
+    """Teacher-student « auto-encodeur » : teacher = EMA du student, initialisé au backbone de départ
+(pré-entraîné), qui sert de représentation de référence.
+      z1, z2 = student(vue 1, y)         (CLS de la vue 1, token y = prédiction de la vue 2)
+      z1'    = teacher(vue 1)            (mêmes niveaux actifs que le student)
+      z2'    = teacher(vue 2)            (vue complète)
+      L1 = MSE(z1, z1') + somme sur les niveaux actifs de la vue 1 de MSE(decoders[q](z1), imagette q)
+           (ancrage au teacher + reconstruction par les décodeurs, figés si freeze_decoders)
+      L2 = MSE(z2, z2')                  (forward)
+      L3 = MSE(mlp(z1, z2'), y)          (modèle inverse)
+    loss = L1 + L2 + L3 (ablation : L1 + L2). Le teacher ne reçoit pas de gradient ; mis à jour par EMA.
+    random_levels / drop_inactive : vue 1 seulement. Mosaïque fovéale uniquement. Warmup puis cosinus.
+    Colonnes du log : loss_1 = L2 (alignement), loss_2 = L3 (shift), loss_3 = MSE(z1, z1') (ancrage),
+    loss_4 = reconstruction ; std_z1 / std_z2p = écart-type des CLS z1 (student) et z2' (teacher)
+    (moyenne sur les 768 dimensions de l'écart-type sur le batch). Sonde : référence = première valeur
+    loggée (validation) ; avertissement si l'une des deux tombe sous (1 - std_warn_drop) x la référence.
+    freeze_decoders=True : décodeurs (pré-entraînés) fixes ; alpha est ignoré.
     """
     os.makedirs(save_dir, exist_ok=True)
     run_name = run_name or datetime.now().strftime("%Y%m%d")
@@ -742,12 +737,13 @@ def train_ts_autoencoder(
     for p in decoders.parameters():
         p.requires_grad = not freeze_decoders
 
-    # copie du backbone au format ViT timm, sur CPU, pour la clé "teacher" du checkpoint (non entraînée)
-    vit_copy = deepcopy(dino_model)
+    # teacher : ViT timm, EMA du student, initialisé au même backbone (référence)
+    teacher = deepcopy(dino_model).to(device)
     if not layernorm:
-        vit_copy.norm = nn.Identity()
-    for p in vit_copy.parameters():
+        teacher.norm = nn.Identity()
+    for p in teacher.parameters():
         p.requires_grad = False
+    teacher.eval()
 
     backbone_params, head_params = split_backbone_head_params(student)
     groups = [
@@ -778,6 +774,7 @@ def train_ts_autoencoder(
             raise ValueError(f"Reprise incohérente : checkpoint patch_only={ckpt.get('patch_only', False)}, "
                              f"config patch_only={patch_only}")
         student.load_state_dict(ckpt["student"])
+        teacher.load_state_dict(ckpt["teacher"])
         mlp.load_state_dict(ckpt["mlp"])
         decoders.load_state_dict(ckpt["decoders"])
         history = ckpt["history"]
@@ -801,7 +798,8 @@ def train_ts_autoencoder(
         history = {"epoch": [], "batch": [],
                    "train_loss_1": [], "val_loss_1": [],
                    "train_loss_2": [], "val_loss_2": [],
-                   "train_loss_3": [], "val_loss_3": []}
+                   "train_loss_3": [], "val_loss_3": [],
+                   "train_loss_4": [], "val_loss_4": []}
     print(f"LR courante : {scheduler.get_last_lr()}")
     for k in ("train_std_z1", "train_std_z2p", "val_std_z1", "val_std_z2p"):   # sonde d'écart-type des CLS
         history.setdefault(k, [float("nan")] * len(history["epoch"]))           # (NaN : checkpoint plus ancien)
@@ -810,17 +808,20 @@ def train_ts_autoencoder(
     cls_std = {}                                   # écart-types du dernier appel à losses (z1, z2')
 
     def losses(img1, img2, y_target, active, keep):
-        """(L2 alignement, L3 shift, L1 reconstruction), en float32 ; écart-types dans cls_std."""
+        """(L2 alignement, L3 shift, ancrage MSE(z1, z1'), reconstruction), en float32 ;
+        écart-types dans cls_std."""
+        with torch.no_grad():
+            z1p = vit_forward_tokens(teacher, img1, keep)[:, 0].float()
+            z2p = vit_forward_tokens(teacher, img2)[:, 0].float()
         z1, z2 = student(img1, y_target, layernorm=layernorm, keep=keep)
-        with torch.set_grad_enabled(torch.is_grad_enabled() and not stop_grad_target):
-            z2p = student.forward_cls(img2, layernorm=layernorm)
-        z1, z2, z2p = z1.float(), z2.float(), z2p.float()
+        z1, z2 = z1.float(), z2.float()
         cls_std["z1"] = z1.detach().std(dim=0).mean().item()
-        cls_std["z2p"] = z2p.detach().std(dim=0).mean().item()
+        cls_std["z2p"] = z2p.std(dim=0).mean().item()
         loss_align = criterion(z2, z2p)
         loss_shift = criterion(mlp(z1, z2p).float(), y_target)
+        loss_anchor = criterion(z1, z1p)
         loss_rec = _reconstruction_loss(decoders, z1, img1, active, criterion)
-        return loss_align, loss_shift, loss_rec
+        return loss_align, loss_shift, loss_anchor, loss_rec
 
     for epoch in range(resume_epoch, epochs):
         if torch.cuda.is_available():
@@ -828,7 +829,7 @@ def train_ts_autoencoder(
         student.train()
         mlp.train()
         decoders.train(not freeze_decoders)
-        running = [0.0, 0.0, 0.0]
+        running = [0.0, 0.0, 0.0, 0.0]
         running_std = [0.0, 0.0]
 
         mult = (1 - 0.95**epoch) / (1 - 0.95**max(epochs - 1, 1))
@@ -848,30 +849,33 @@ def train_ts_autoencoder(
             active, keep = batch_level_and_keep(img1)
 
             with torch.autocast("cuda", dtype=torch.float16):
-                loss_align, loss_shift, loss_rec = losses(img1, img2, y_target, active, keep)
-            loss = loss_align + loss_rec if ablation else loss_align + loss_shift + loss_rec
-            for i, l in enumerate((loss_align, loss_shift, loss_rec)):
+                loss_align, loss_shift, loss_anchor, loss_rec = losses(img1, img2, y_target, active, keep)
+            loss = loss_align + loss_anchor + loss_rec
+            if not ablation:
+                loss = loss + loss_shift
+            for i, l in enumerate((loss_align, loss_shift, loss_anchor, loss_rec)):
                 running[i] += l.item()
             running_std[0] += cls_std["z1"]
             running_std[1] += cls_std["z2p"]
 
             optimizer.zero_grad(set_to_none=True)
-            scaler.scale(loss).backward()          # un seul backward : gradients des deux forwards sommés
+            scaler.scale(loss).backward()
             scaler.step(optimizer)
             scaler.update()
-            del img1, img2, y_target, loss, loss_align, loss_shift, loss_rec
+            update_ema_student_teacher(student, teacher, momentum=ema_momentum)
+            del img1, img2, y_target, loss, loss_align, loss_shift, loss_anchor, loss_rec
 
             if (batch_idx + 1) % log_interval == 0:
                 avg = [r / log_interval for r in running]
-                running = [0.0, 0.0, 0.0]
+                running = [0.0, 0.0, 0.0, 0.0]
                 avg_std = [r / log_interval for r in running_std]
                 running_std = [0.0, 0.0]
-                pbar.set_postfix({"align/shift/rec": " / ".join(f"{a:.4f}" for a in avg)})
+                pbar.set_postfix({"align/shift/anchor/rec": " / ".join(f"{a:.4f}" for a in avg)})
 
                 student.eval()
                 mlp.eval()
                 decoders.eval()
-                val = [0.0, 0.0, 0.0]
+                val = [0.0, 0.0, 0.0, 0.0]
                 val_std = [0.0, 0.0]
                 val_iter = iter(val_loader)
                 with torch.inference_mode():
@@ -883,12 +887,12 @@ def train_ts_autoencoder(
                             val[i] += l.item() / val_batches
                         val_std[0] += cls_std["z1"] / val_batches
                         val_std[1] += cls_std["z2p"] / val_batches
-                print(f"Train (align/shift/rec) : {avg[0]:.4f} / {avg[1]:.4f} / {avg[2]:.4f} | "
-                      f"val : {val[0]:.4f} / {val[1]:.4f} / {val[2]:.4f}")
+                print("Train (align/shift/anchor/rec) : " + " / ".join(f"{a:.4f}" for a in avg)
+                      + " | val : " + " / ".join(f"{v:.4f}" for v in val))
 
                 history["epoch"].append(epoch + 1)
                 history["batch"].append(batch_idx + 1)
-                for i in range(3):
+                for i in range(4):
                     history[f"train_loss_{i+1}"].append(avg[i])
                     history[f"val_loss_{i+1}"].append(val[i])
                 history["train_std_z1"].append(avg_std[0])
@@ -904,19 +908,17 @@ def train_ts_autoencoder(
                 if min(ratio) < 1 - std_warn_drop:
                     print(f"⚠️  ATTENTION : l'écart-type des CLS a baissé de plus de {100 * std_warn_drop:.0f} % "
                           f"par rapport à la référence ({ref[0]:.4f} / {ref[1]:.4f}) : possible effondrement "
-                          f"d'échelle (L2 qui baisse en rétrécissant les embeddings).")
+                          f"d'échelle des embeddings.")
 
-                copy_student_to_vit(student, vit_copy)    # copie exacte du backbone, pour la clé "teacher"
                 _atomic_save({
                     "epoch": epoch, "batch": batch_idx + 1,
                     "autoencoder": True,
                     "patch_only": patch_only,
                     "drop_inactive": drop_inactive,
-                    "stop_grad_target": stop_grad_target,
+                    "ema_momentum": ema_momentum,
                     "freeze_decoders": freeze_decoders,
                     "student": student.state_dict(),
-                    "teacher": vit_copy.state_dict(),
-                    "teacher_is_student_copy": True,
+                    "teacher": teacher.state_dict(),
                     "mlp": mlp.state_dict(),
                     "decoders": decoders.state_dict(),
                     "history": history,

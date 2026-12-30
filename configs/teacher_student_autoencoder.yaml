@@ -1,8 +1,7 @@
-# « Auto-encodeur » sans teacher (scripts/train_teacher_student_autoencoder.py) : un seul réseau (student),
-# L1 = reconstruction des imagettes actives de la vue 1 par 4 CLS_decoder, L2 = MSE(z2, z2'), L3 = inverse,
-# z2' (CLS de la vue 2) calculé sans gradient.
+# Teacher-student « auto-encodeur » (scripts/train_teacher_student_autoencoder.py) : teacher EMA du student,
+# initialisé au backbone pré-entraîné ; L1 = MSE(z1, z1' teacher) + reconstruction des imagettes actives de la
+# vue 1 par 4 CLS_decoder ; L2 = MSE(z2, z2' teacher) ; L3 = inverse.
 # Hérite de teacher_student.yaml (patch_only, drop_inactive, random_levels, données, curriculum, start_center).
-# ema_momentum est hérité mais inutilisé (pas de teacher).
 defaults:
   - teacher_student
 
@@ -19,7 +18,7 @@ training:
   # si pretrained_backbone :
   backbone_lr_scale_finetuning: 0.03   # backbone à lr x 0.03 = 3e-6 ; cross-attention et modèle inverse restent à lr
   freeze_decoders: true                # décodeurs pré-entraînés figés : L1 sert d'ancrage
-  stop_grad_target: true     # z2' sans gradient : cible fixe pour L2 et L3, pas de backward sur la vue 2
+  ema_momentum: 0.996        # teacher = EMA du student (teacher_student.yaml : 0.9999)
   std_warn_drop: 0.6         # avertissement si l'écart-type des CLS baisse de plus de 60 % vs le premier log
-  grad_checkpoint: false     # inutile avec stop_grad_target (une seule vue avec gradient) ; true si mémoire GPU juste
+  grad_checkpoint: false     # une seule vue avec gradient (le teacher calcule z1' et z2') ; true si mémoire GPU juste
   save_dir: ../checkpoints/checkpoints_ts_autoencoder
