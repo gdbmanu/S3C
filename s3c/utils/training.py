@@ -666,6 +666,7 @@ def train_ts_autoencoder(
         drop_inactive=False,      # niveaux inactifs de la vue 1 retirés (tokens) au lieu d'être mis à zéro
         grad_checkpoint=False,    # gradient checkpointing des blocs du student (mémoire GPU)
         ema_momentum=0.996,       # teacher = EMA du student (initialisé au backbone pré-entraîné)
+        detach_patches_warmup=False,  # pendant le warmup, la cross-attention lit les tokens image détachés
         std_warn_drop=0.6,        # avertissement si l'écart-type des CLS baisse de plus de 60 % vs la référence
         train_dir="", val_dir="",
         batch_size=32, device="cuda", epochs=10,
@@ -694,6 +695,9 @@ def train_ts_autoencoder(
     (moyenne sur les 768 dimensions de l'écart-type sur le batch). Sonde : référence = première valeur
     loggée (validation) ; avertissement si l'une des deux tombe sous (1 - std_warn_drop) x la référence.
     freeze_decoders=True : décodeurs (pré-entraînés) fixes ; alpha est ignoré.
+    detach_patches_warmup=True : pendant les warmup_epochs premières époques, la cross-attention lit les
+    tokens image de la vue 1 détachés : L2 n'entraîne que la branche y (initialisée au hasard), le backbone
+    n'évolue que par L1 et L3 ; ensuite, le gradient de L2 remonte de nouveau dans le backbone.
     """
     os.makedirs(save_dir, exist_ok=True)
     run_name = run_name or datetime.now().strftime("%Y%m%d")
@@ -829,6 +833,12 @@ def train_ts_autoencoder(
         student.train()
         mlp.train()
         decoders.train(not freeze_decoders)
+        detach = detach_patches_warmup and epoch < warmup_epochs
+        for blk in student.blocks:
+            blk.detach_kv = detach
+        if detach_patches_warmup:
+            print("Patch tokens " + ("détachés dans la cross-attention (warmup) : L2 n'entraîne que la branche y"
+                                     if detach else "non détachés : L2 entraîne aussi le backbone"))
         running = [0.0, 0.0, 0.0, 0.0]
         running_std = [0.0, 0.0]
 
@@ -916,6 +926,7 @@ def train_ts_autoencoder(
                     "patch_only": patch_only,
                     "drop_inactive": drop_inactive,
                     "ema_momentum": ema_momentum,
+                    "detach_patches_warmup": detach_patches_warmup,
                     "freeze_decoders": freeze_decoders,
                     "student": student.state_dict(),
                     "teacher": teacher.state_dict(),

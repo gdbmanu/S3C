@@ -12,6 +12,9 @@ class ViTBlockWithYFull(nn.Module):
         super().__init__()
         # patch_only : le token y ne lit que les patch tokens (pas le CLS) dans la cross-attention
         self.patch_only = patch_only
+        # detach_kv : tokens image lus par la cross-attention détachés (le gradient du token y ne remonte
+        # pas dans le flux image) ; simple attribut, False par défaut (comportement d'origine)
+        self.detach_kv = False
 
         # --- Image branch (identique au ViT original)
         self.norm1_x = blk.norm1
@@ -51,6 +54,8 @@ class ViTBlockWithYFull(nn.Module):
         y = self.norm1_y(y)
 
         kv = x[:, 1:] if self.patch_only else x      # x[:, 0] = CLS
+        if self.detach_kv:
+            kv = kv.detach()
         y_attn, _ = self.cross_attn(
             query=y,
             key=kv, # !!!.detach(),

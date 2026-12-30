@@ -3,6 +3,7 @@
   z1, z2 = student(vue 1, y)   (vue 1 avec random_levels) ; z1', z2' = CLS du teacher sur les vues 1 et 2
   L1 = MSE(z1, z1') + somme sur les niveaux actifs de la vue 1 de MSE(CLS_decoder_q(z1), imagette q)
   L2 = MSE(z2, z2')  (forward) ;  L3 = MSE(mlp(z1, z2'), y)  (inverse) ;  loss = L1 + L2 + L3
+  training.detach_patches_warmup : pendant le warmup, L2 n'entraîne que la branche y (patch tokens détachés).
 Curriculum sur sigma et start_center comme dans le teacher-student. Voir train_ts_autoencoder.
 
 model.pretrained_backbone : checkpoint de student_pretrain.py (backbone + décodeurs) ; le backbone apprend à
@@ -114,6 +115,7 @@ def main():
         drop_inactive     = t.get("drop_inactive", False),
         grad_checkpoint   = t.get("grad_checkpoint", False),
         ema_momentum      = float(t["ema_momentum"]),
+        detach_patches_warmup = t.get("detach_patches_warmup", False),
         std_warn_drop     = float(t.get("std_warn_drop", 0.6)),
         train_dir         = d["train_dir"],
         val_dir           = d["val_dir"],
