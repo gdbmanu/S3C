@@ -8,6 +8,9 @@
 defaults:
   - teacher_student_autoencoder
 
+model:
+  pretrained_backbone: null  # (hérité du fine-tuning, sans objet ici)
+
 training:
   epochs: 60
   alpha: 1.0e-4              # learning rate des décodeurs CLS

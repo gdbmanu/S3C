@@ -1,9 +1,9 @@
-"""Teacher-student « auto-encodeur », appris from scratch (backbone ViT non pré-entraîné).
+"""« Auto-encodeur » sans teacher : un seul réseau (student), tous les gradients passent par lui.
 
-Même pipeline que train_teacher_student.py ; seule change la loss sur le CLS de la vue 1 :
-au lieu de MSE(z1, z1 teacher), quatre CLS_decoder (un par niveau de la mosaïque fovéale) prédisent
-depuis z1 les imagettes 64 x 64 des niveaux actifs, et L1 = somme des MSE sur ces niveaux.
-loss = L1 + L2 (forward, y) + L3 (modèle inverse). Voir s3c.utils.training.train_ts_autoencoder.
+  z1, z2 = student(vue 1, y)   (vue 1 avec random_levels) ; z2' = CLS du student sur la vue 2 (complète)
+  L1 = somme sur les niveaux actifs de la vue 1 de MSE(CLS_decoder_q(z1), imagette q)   (reconstruction)
+  L2 = MSE(z2, z2')  (forward) ;  L3 = MSE(mlp(z1, z2'), y)  (inverse) ;  loss = L1 + L2 + L3
+Curriculum sur sigma et start_center comme dans le teacher-student. Voir train_ts_autoencoder.
 
 model.pretrained_backbone : checkpoint de student_pretrain.py ; le backbone et les décodeurs en sont
 chargés, et le backbone comme les décodeurs apprennent à training.alpha_backbone_finetuning ;
@@ -110,6 +110,7 @@ def main():
         ablation          = m["ablation"],
         patch_only        = m.get("patch_only", False),
         drop_inactive     = t.get("drop_inactive", False),
+        grad_checkpoint   = t.get("grad_checkpoint", False),
         train_dir         = d["train_dir"],
         val_dir           = d["val_dir"],
         batch_size        = t["batch_size"],
@@ -123,7 +124,6 @@ def main():
         alpha             = alpha,
         log_interval      = t["log_interval"],
         val_batches       = t["val_batches"],
-        ema_momentum      = float(t["ema_momentum"]),
         save_dir          = str(save_dir),
         run_name          = run_name,
         resume_checkpoint = t["resume_checkpoint"],

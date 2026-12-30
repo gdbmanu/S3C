@@ -1,19 +1,21 @@
-# Teacher-student « auto-encodeur » from scratch (scripts/train_teacher_student_autoencoder.py).
-# Hérite de teacher_student.yaml (patch_only, drop_inactive, données, curriculum...).
-# L1 = reconstruction des imagettes 64x64 actives de la vue 1 par 4 CLS_decoder (au lieu de z1 vs teacher).
+# « Auto-encodeur » sans teacher (scripts/train_teacher_student_autoencoder.py) : un seul réseau (student),
+# L1 = reconstruction des imagettes actives de la vue 1 par 4 CLS_decoder, L2 = MSE(z2, z2'), L3 = inverse.
+# Hérite de teacher_student.yaml (patch_only, drop_inactive, random_levels, données, curriculum, start_center).
+# ema_momentum est hérité mais inutilisé (pas de teacher).
 defaults:
   - teacher_student
 
 model:
-  pretrained: false          # from scratch
+  pretrained: false          # pas de poids DINO
   decoder_hidden_dim: 1536   # CLS_decoder : 768 -> 1536 -> 4096 -> 64x8x8 -> ... -> 3x64x64
-  pretrained_backbone: null  # checkpoint de student_pretrain.py (backbone + décodeurs) ; null = from scratch
+  # checkpoint de student_pretrain.py (backbone + décodeurs) ; null = from scratch
+  pretrained_backbone: ../checkpoints/checkpoints_ts_autoencoder/20261224_pretrain_checkpoint.pt
 
 training:
-  backbone_lr_scale: 1.0     # from scratch : tout apprend à lr (backbone, forward, inverse, et décodeurs via alpha)
+  backbone_lr_scale: 1.0     # from scratch seulement (remplacé par alpha_backbone_finetuning si pretrained_backbone)
   head_lr_scale: 1.0         # branche forward (cross-attention, y) à lr, comme le modèle inverse
-  ema_momentum: 0.996        # teacher EMA qui suit le student (0.9999 = quasi figé)
-  alpha: 1.0e-4              # learning rate des 4 décodeurs CLS (L1)
+  alpha: 1.0e-4              # from scratch : learning rate des 4 décodeurs CLS (L1)
   alpha_backbone_finetuning: 1.0e-5   # si pretrained_backbone : learning rate du backbone ET des décodeurs
-                                      # (remplace alpha et backbone_lr_scale) ; cross-attention et modèle inverse restent à lr
+                                      # (backbone x 0.1) ; cross-attention et modèle inverse restent à lr
+  grad_checkpoint: true      # deux vues avec gradient : gradient checkpointing des blocs (mémoire GPU)
   save_dir: ../checkpoints/checkpoints_ts_autoencoder
