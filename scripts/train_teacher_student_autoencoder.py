@@ -3,10 +3,11 @@
   z1, z2 = student(vue 1, y)   (vue 1 avec random_levels) ; z2' = CLS du student sur la vue 2 (complète)
   L1 = somme sur les niveaux actifs de la vue 1 de MSE(CLS_decoder_q(z1), imagette q)   (reconstruction)
   L2 = MSE(z2, z2')  (forward) ;  L3 = MSE(mlp(z1, z2'), y)  (inverse) ;  loss = L1 + L2 + L3
+  z2' sans gradient par défaut (training.stop_grad_target: true) : cible fixe, vue 2 sans backward.
 Curriculum sur sigma et start_center comme dans le teacher-student. Voir train_ts_autoencoder.
 
-model.pretrained_backbone : checkpoint de student_pretrain.py ; le backbone et les décodeurs en sont
-chargés, et le backbone comme les décodeurs apprennent à training.alpha_backbone_finetuning ;
+model.pretrained_backbone : checkpoint de student_pretrain.py (backbone + décodeurs) ; le backbone apprend à
+lr x training.backbone_lr_scale_finetuning, les décodeurs restent figés (training.freeze_decoders) ;
 la branche forward (cross-attention) et le modèle inverse restent à training.lr.
 
 Exemple (depuis S3C/scripts/) :
@@ -74,16 +75,18 @@ def main():
     # ── backbone et décodeurs pré-entraînés (student_pretrain.py) ─────────
     alpha = float(t["alpha"])
     backbone_lr_scale = float(t["backbone_lr_scale"])
+    freeze_decoders = False
     if m.get("pretrained_backbone"):
         ckpt = torch.load(m["pretrained_backbone"], map_location="cpu")
         if ckpt.get("layernorm", False) != m["layernorm"]:
             raise ValueError(f"pré-entraînement layernorm={ckpt.get('layernorm')}, config layernorm={m['layernorm']}")
         base_model.load_state_dict(ckpt["backbone"])
         decoders.load_state_dict(ckpt["decoders"])
-        alpha = float(t["alpha_backbone_finetuning"])               # décodeurs
-        backbone_lr_scale = alpha / float(t["lr"])                  # backbone au même learning rate
+        backbone_lr_scale = float(t["backbone_lr_scale_finetuning"])   # backbone plus rigide
+        freeze_decoders = bool(t.get("freeze_decoders", True))          # têtes de L1 figées
         print(f"Backbone et décodeurs chargés depuis {m['pretrained_backbone']} ; "
-              f"lr backbone = lr décodeurs = {alpha}")
+              f"lr backbone = {backbone_lr_scale * float(t['lr']):.1e} ; "
+              f"décodeurs {'figés' if freeze_decoders else f'à {alpha:.1e}'}")
         del ckpt
 
     data_kwargs = dict(
@@ -111,6 +114,8 @@ def main():
         patch_only        = m.get("patch_only", False),
         drop_inactive     = t.get("drop_inactive", False),
         grad_checkpoint   = t.get("grad_checkpoint", False),
+        stop_grad_target  = t.get("stop_grad_target", True),
+        std_warn_drop     = float(t.get("std_warn_drop", 0.6)),
         train_dir         = d["train_dir"],
         val_dir           = d["val_dir"],
         batch_size        = t["batch_size"],
@@ -122,6 +127,7 @@ def main():
         backbone_lr_scale = backbone_lr_scale,
         head_lr_scale     = float(t["head_lr_scale"]),
         alpha             = alpha,
+        freeze_decoders   = freeze_decoders,
         log_interval      = t["log_interval"],
         val_batches       = t["val_batches"],
         save_dir          = str(save_dir),
