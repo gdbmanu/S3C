@@ -16,11 +16,11 @@ training:
   head_lr_scale: 1.0         # branche forward (cross-attention, y) à lr, comme le modèle inverse
   alpha: 1.0e-4              # from scratch : learning rate des 4 décodeurs CLS (L1)
   # si pretrained_backbone :
-  backbone_lr_scale_finetuning: 0.03   # backbone à lr x 0.03 = 3e-6 ; cross-attention et modèle inverse restent à lr
+  backbone_lr_scale_finetuning: 0.01   # backbone à lr x 0.01 = 1e-6 ; cross-attention et modèle inverse restent à lr
   freeze_decoders: true                # décodeurs pré-entraînés figés : L1 sert d'ancrage
-  ema_momentum: 0.996        # teacher = EMA du student (teacher_student.yaml : 0.9999)
-  detach_patches_warmup: true   # pendant le warmup, patch tokens détachés dans la cross-attention :
-                                # la branche y (aléatoire au départ) n'entraîne pas encore le backbone
-  std_warn_drop: 0.6         # avertissement si l'écart-type des CLS baisse de plus de 60 % vs le premier log
+  ema_momentum: 0.9999       # teacher = EMA lente du student (1.0 = figé sur le pré-entraînement)
+  detach_patches_warmup: false  # true : pendant le warmup, L2 n'entraîne que la branche y (patch tokens
+                                # détachés) ; false : le backbone évolue doucement dès le warmup (lr depuis 0)
+  std_warn_drop: 0.6         # avertissement si l'écart-type du teacher (z2') baisse de plus de 60 % vs le premier log
   grad_checkpoint: false     # une seule vue avec gradient (le teacher calcule z1' et z2') ; true si mémoire GPU juste
   save_dir: ../checkpoints/checkpoints_ts_autoencoder

@@ -1,3 +1,4 @@
+import math
 import os
 from copy import deepcopy
 
@@ -667,7 +668,7 @@ def train_ts_autoencoder(
         grad_checkpoint=False,    # gradient checkpointing des blocs du student (mémoire GPU)
         ema_momentum=0.996,       # teacher = EMA du student (initialisé au backbone pré-entraîné)
         detach_patches_warmup=False,  # pendant le warmup, la cross-attention lit les tokens image détachés
-        std_warn_drop=0.6,        # avertissement si l'écart-type des CLS baisse de plus de 60 % vs la référence
+        std_warn_drop=0.6,        # avertissement si l'écart-type du teacher (z2') baisse de plus de 60 % vs la référence
         train_dir="", val_dir="",
         batch_size=32, device="cuda", epochs=10,
         lr=1e-4, weight_decay=1e-4, warmup_epochs=5,
@@ -689,11 +690,12 @@ def train_ts_autoencoder(
       L2 = MSE(z2, z2')                  (forward)
       L3 = MSE(mlp(z1, z2'), y)          (modèle inverse)
     loss = L1 + L2 + L3 (ablation : L1 + L2). Le teacher ne reçoit pas de gradient ; mis à jour par EMA.
-    random_levels / drop_inactive : vue 1 seulement. Mosaïque fovéale uniquement. Warmup puis cosinus.
+    random_levels / drop_inactive : vue 1 seulement. Mosaïque fovéale uniquement. Learning rate réglé
+    à chaque batch : warmup linéaire depuis 0 sur warmup_epochs, puis cosinus jusqu'à 0.
     Colonnes du log : loss_1 = L2 (alignement), loss_2 = L3 (shift), loss_3 = MSE(z1, z1') (ancrage),
     loss_4 = reconstruction ; std_z1 / std_z2p = écart-type des CLS z1 (student) et z2' (teacher)
     (moyenne sur les 768 dimensions de l'écart-type sur le batch). Sonde : référence = première valeur
-    loggée (validation) ; avertissement si l'une des deux tombe sous (1 - std_warn_drop) x la référence.
+    loggée (validation) ; avertissement si celui du teacher tombe sous (1 - std_warn_drop) x la référence.
     freeze_decoders=True : décodeurs (pré-entraînés) fixes ; alpha est ignoré.
     detach_patches_warmup=True : pendant les warmup_epochs premières époques, la cross-attention lit les
     tokens image de la vue 1 détachés : L2 n'entraîne que la branche y (initialisée au hasard), le backbone
@@ -758,13 +760,18 @@ def train_ts_autoencoder(
     if not freeze_decoders:
         groups.append({"params": decoders.parameters(), "lr": alpha})
     optimizer = torch.optim.AdamW(groups, weight_decay=weight_decay)
-    # warmup linéaire puis cosinus jusqu'à 0 à la dernière époque
-    scheduler = SequentialLR(
-        optimizer,
-        schedulers=[LinearLR(optimizer, start_factor=0.1, total_iters=max(warmup_epochs, 1)),
-                    CosineAnnealingLR(optimizer, T_max=max(epochs - warmup_epochs, 1))],
-        milestones=[max(warmup_epochs, 1)],
-    )
+    # learning rate réglé à chaque batch (pas de scheduler) : warmup linéaire depuis 0, puis cosinus jusqu'à 0
+    base_lrs = [g["lr"] for g in optimizer.param_groups]
+
+    def set_lr(t):
+        """t : temps en époques (fractionnaire) depuis le début de l'entraînement."""
+        if t < warmup_epochs:
+            f = t / warmup_epochs
+        else:
+            f = 0.5 * (1 + math.cos(math.pi * min((t - warmup_epochs) / max(epochs - warmup_epochs, 1), 1.0)))
+        for g, base in zip(optimizer.param_groups, base_lrs):
+            g["lr"] = base * f
+
     try:
         scaler = torch.amp.GradScaler("cuda")      # PyTorch >= 2.3
     except AttributeError:
@@ -788,12 +795,9 @@ def train_ts_autoencoder(
         opt = torch.load(optim_file, map_location=device) if os.path.exists(optim_file) else None
         if opt is not None and (opt["epoch"], opt["batch"]) == (resume_epoch, resume_batch):
             optimizer.load_state_dict(opt["optimizer"])
-            scheduler.load_state_dict(opt["scheduler"])
             scaler.load_state_dict(opt["scaler"])
         else:
             print("État de l'optimiseur absent ou incohérent : optimiseur réinitialisé")
-            for _ in range(resume_epoch):
-                scheduler.step()
         del opt
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -804,7 +808,7 @@ def train_ts_autoencoder(
                    "train_loss_2": [], "val_loss_2": [],
                    "train_loss_3": [], "val_loss_3": [],
                    "train_loss_4": [], "val_loss_4": []}
-    print(f"LR courante : {scheduler.get_last_lr()}")
+    print(f"LR maximales (fin du warmup) : {base_lrs}")
     for k in ("train_std_z1", "train_std_z2p", "val_std_z1", "val_std_z2p"):   # sonde d'écart-type des CLS
         history.setdefault(k, [float("nan")] * len(history["epoch"]))           # (NaN : checkpoint plus ancien)
 
@@ -868,6 +872,7 @@ def train_ts_autoencoder(
             running_std[0] += cls_std["z1"]
             running_std[1] += cls_std["z2p"]
 
+            set_lr(epoch + (batch_idx + 1) / len(train_loader))
             optimizer.zero_grad(set_to_none=True)
             scaler.scale(loss).backward()
             scaler.step(optimizer)
@@ -898,7 +903,8 @@ def train_ts_autoencoder(
                         val_std[0] += cls_std["z1"] / val_batches
                         val_std[1] += cls_std["z2p"] / val_batches
                 print("Train (align/shift/anchor/rec) : " + " / ".join(f"{a:.4f}" for a in avg)
-                      + " | val : " + " / ".join(f"{v:.4f}" for v in val))
+                      + " | val : " + " / ".join(f"{v:.4f}" for v in val)
+                      + f" | lr backbone {optimizer.param_groups[0]['lr']:.1e}")
 
                 history["epoch"].append(epoch + 1)
                 history["batch"].append(batch_idx + 1)
@@ -913,12 +919,13 @@ def train_ts_autoencoder(
                 # sonde : écart-type des CLS (validation, vues complètes) vs la première valeur loggée
                 ref = [next(v for v in history[k] if v == v) for k in ("val_std_z1", "val_std_z2p")]
                 ratio = [v / r if r > 0 else float("nan") for v, r in zip(val_std, ref)]
-                print(f"Écart-type CLS (val) z1 / z2' : {val_std[0]:.4f} / {val_std[1]:.4f} "
-                      f"({100 * ratio[0]:.0f} % / {100 * ratio[1]:.0f} % de la référence)")
-                if min(ratio) < 1 - std_warn_drop:
-                    print(f"⚠️  ATTENTION : l'écart-type des CLS a baissé de plus de {100 * std_warn_drop:.0f} % "
-                          f"par rapport à la référence ({ref[0]:.4f} / {ref[1]:.4f}) : possible effondrement "
-                          f"d'échelle des embeddings.")
+                print(f"Écart-type CLS (val) teacher z2' : {val_std[1]:.4f} ({100 * ratio[1]:.0f} % de la référence) | "
+                      f"student z1 : {val_std[0]:.4f} ({100 * ratio[0]:.0f} % de la référence, "
+                      f"{100 * val_std[0] / max(val_std[1], 1e-12):.0f} % du teacher)")
+                if ratio[1] < 1 - std_warn_drop:
+                    print(f"⚠️  ATTENTION : l'écart-type du teacher a baissé de plus de {100 * std_warn_drop:.0f} % "
+                          f"({ref[1]:.4f} -> {val_std[1]:.4f} ; student : {val_std[0]:.4f}) : possible "
+                          f"effondrement d'échelle des embeddings.")
 
                 _atomic_save({
                     "epoch": epoch, "batch": batch_idx + 1,
@@ -937,7 +944,6 @@ def train_ts_autoencoder(
                 _atomic_save({
                     "epoch": epoch, "batch": batch_idx + 1,
                     "optimizer": optimizer.state_dict(),
-                    "scheduler": scheduler.state_dict(),
                     "scaler": scaler.state_dict(),
                 }, optim_path)
                 pd.DataFrame(history).to_csv(log_path, index=False)
@@ -951,7 +957,6 @@ def train_ts_autoencoder(
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
             print("Peak MB:", torch.cuda.max_memory_allocated() / 1024**2)
-        scheduler.step()
 
     if os.path.exists(optim_path):
         os.remove(optim_path)
