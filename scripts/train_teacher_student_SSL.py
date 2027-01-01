@@ -5,12 +5,15 @@ Un seul réseau, appelé student (pas de teacher, pas d'EMA) :
   loss = MSE(z2, z2') + sub_jepa_lambda * SubSIGReg({z2, z2'}) + MSE(mlp(z1, z2'), y)
 Pas de stop-gradient (sauf training.stop_grad_target=true, ablation) : c'est SubSIGReg qui empêche
 l'effondrement. random_levels / drop_inactive s'appliquent à la vue 1, comme dans le teacher-student.
+training.reg_z1=true (défaut de la config) : SubSIGReg sur z1 (vue 1) au lieu de {z2, z2'}, et z2' calculé
+sans gradient ; training.reg_z1=false : LeJEPA d'origine ci-dessus.
 Learning rate : warmup linéaire puis cosinus jusqu'à 0 à la dernière époque (training.epochs).
 Colonnes du log : loss_1 = prédiction, loss_2 = inverse, loss_3 = SubSIGReg (non pondérée).
 Voir s3c.utils.training.train_ssl_lejepa.
 
 Exemple (depuis S3C/scripts/) :
   nice python train_teacher_student_SSL.py --config ../configs/teacher_student_SSL.yaml
+  nice python train_teacher_student_SSL.py --config ../configs/teacher_student_SSL.yaml training.reg_z1=false   # LeJEPA d'origine
 """
 import argparse
 from pathlib import Path
@@ -98,6 +101,7 @@ def main():
         sub_jepa          = sub_jepa,
         sub_jepa_lambda   = float(t["sub_jepa_lambda"]),
         stop_grad_target  = t.get("stop_grad_target", False),
+        reg_z1            = t.get("reg_z1", False),
         grad_checkpoint   = t.get("grad_checkpoint", False),
         std_min           = float(t["std_min"]) / t["zoom"],
         std_max           = float(t["std_max"]) / t["zoom"],

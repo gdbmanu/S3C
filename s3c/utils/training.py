@@ -387,6 +387,7 @@ def train_ssl_lejepa(
         drop_inactive=False,      # niveaux inactifs de la vue 1 retirés (tokens) au lieu d'être mis à zéro
         sub_jepa_lambda=0.05,     # poids de la régularisation
         stop_grad_target=False,   # ablation : z2' détaché dans la loss de prédiction
+        reg_z1=False,             # SubSIGReg sur z1 (vue 1, student) et z2' calculé sans gradient
         grad_checkpoint=False,    # gradient checkpointing des blocs du student (mémoire GPU)
         train_dir="", val_dir="",
         batch_size=32, device="cuda", epochs=60,
@@ -405,6 +406,9 @@ def train_ssl_lejepa(
       loss_reg  = SubSIGReg({z2, z2'})                 (échantillon commun de 2B vecteurs)
       loss_inv  = MSE(mlp(z1, z2'), y)                 (modèle inverse ; gradient par z1 et z2')
       loss = loss_pred + sub_jepa_lambda * loss_reg + loss_inv      (ablation : sans loss_inv)
+    reg_z1=True : loss_reg = SubSIGReg(z1) et z2' est calculé sans gradient (cible fixe à chaque pas) ;
+    l'encodeur ne peut plus rendre z2' facile à prédire (pression vers l'invariance), z1 est façonné par
+    SubSIGReg et le modèle inverse, et la vue 2 n'a pas de backward. stop_grad_target est alors sans objet.
     Les deux forwards partagent les poids : un seul backward sur la loss totale, les gradients des deux
     chemins s'additionnent. C'est SubSIGReg, pas un stop-gradient, qui empêche l'effondrement.
     Learning rate : warmup linéaire (warmup_epochs, depuis lr * warmup_start_factor) puis cosinus jusqu'à 0 à la dernière époque.
@@ -515,10 +519,14 @@ def train_ssl_lejepa(
     def losses(img1, img2, y_target, keep, step):
         """(loss_pred, loss_inv, loss_reg), en float32."""
         z1, z2 = student(img1, y_target, layernorm=layernorm, keep=keep)
-        z2p = student.forward_cls(img2, layernorm=layernorm)
+        with torch.set_grad_enabled(torch.is_grad_enabled() and not reg_z1):
+            z2p = student.forward_cls(img2, layernorm=layernorm)
         z1, z2, z2p = z1.float(), z2.float(), z2p.float()
         loss_pred = criterion(z2, z2p.detach() if stop_grad_target else z2p)
-        loss_reg = sub_jepa(torch.stack([z2, z2p]), step)
+        if reg_z1:
+            loss_reg = sub_jepa(z1.unsqueeze(0), step)
+        else:
+            loss_reg = sub_jepa(torch.stack([z2, z2p]), step)
         loss_inv = criterion(mlp(z1, z2p).float(), y_target)
         return loss_pred, loss_inv, loss_reg
 
@@ -591,6 +599,7 @@ def train_ssl_lejepa(
                     "drop_inactive": drop_inactive,
                     "sub_jepa_lambda": sub_jepa_lambda,
                     "stop_grad_target": stop_grad_target,
+                    "reg_z1": reg_z1,
                     "student": student.state_dict(),
                     "teacher": vit_copy.state_dict(),
                     "teacher_is_student_copy": True,

@@ -18,5 +18,7 @@ training:
   sub_jepa_subspaces: 12     # K sous-espaces de dimension 768 / 12 = 64
   sub_jepa_slices: 256       # M directions 1D (partagées entre sous-espaces)
   stop_grad_target: false    # true = z2' détaché dans MSE(z2, z2') (ablation)
-  grad_checkpoint: true      # gradient checkpointing des blocs : activations ~14 Go -> ~1-2 Go, ~30 % de calcul en plus
+  reg_z1: true               # true = SubSIGReg sur z1 (vue 1) et z2' calculé sans gradient : l'encodeur ne peut
+                             # plus rendre la cible facile à prédire (moins d'invariance) ; false = LeJEPA d'origine
+  grad_checkpoint: false     # true si mémoire GPU juste (indispensable avec reg_z1: false, deux vues avec gradient)
   save_dir: ../checkpoints/checkpoints_teacher_student_SSL
